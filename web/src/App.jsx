@@ -9652,7 +9652,8 @@ export default function App() {
         <section className="salon salon-single" aria-label="Selected image">
           <div className="salon-head">
             <span className="t-kind">
-              {batchResults.length > 1
+              {batchResults.length > 1 &&
+              batchResults.some((r) => r?.artifactId === previewResult.artifactId)
                 ? "Selected variation"
                 : previewIsLatest
                   ? "Latest image"
