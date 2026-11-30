@@ -6470,6 +6470,18 @@ pub struct CivitaiSearchQuery {
     /// Empty / omitted → Freya defaults (adapters, checkpoints, embeddings, VAE).
     #[serde(default)]
     pub types: Option<String>,
+    /// Civitai sort: Most Downloaded, Highest Rated, Newest, …
+    #[serde(default)]
+    pub sort: Option<String>,
+    /// Civitai period companion to sort: AllTime, Year, Month, Week, Day.
+    #[serde(default)]
+    pub period: Option<String>,
+    /// Optional base-model family filter (`baseModels=` upstream).
+    #[serde(default, alias = "baseModels")]
+    pub base_models: Option<String>,
+    /// Cursor for infinite scroll (required for deep paging with `query`).
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -6515,14 +6527,36 @@ pub async fn civitai_search(
     let civ = state.civitai.read().await;
     let types = parse_civitai_types(q.types.as_deref());
     let type_refs: Vec<&str> = types.iter().map(String::as_str).collect();
-    let mut items = civ
-        .search_types(&q.q, q.limit, &type_refs, allow_nsfw)
+    let limit = q.limit.clamp(1, 100);
+    let sort = q.sort.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let period = q.period.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let base_models = q
+        .base_models
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cursor = q.cursor.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let page = civ
+        .search_types_page(&crate::civitai::ModelsSearchParams {
+            query: &q.q,
+            limit,
+            types: &type_refs,
+            nsfw: allow_nsfw,
+            sort,
+            period,
+            base_models,
+            cursor,
+        })
         .await
         .map_err(ApiError::from)?;
+    let mut items = page.items;
     if !allow_nsfw {
         items.retain(|c| !looks_nsfw_label(&c.name) && !c.nsfw);
     }
-    Ok(Json(json!({ "items": items })))
+    Ok(Json(json!({
+        "items": items,
+        "nextCursor": page.next_cursor,
+    })))
 }
 
 /// One Civitai type. Installed matches first, then other hits. Does not pin or download.

@@ -124,7 +124,27 @@ pub struct CommunityImagePage {
 }
 
 /// First page is about 20. Civitai accepts up to 200; keep a smaller ceiling.
+/// Also the max for Freya's `/v1/civitai/search` result cap (`freya.civitaiSearchLimit`).
 const COMMUNITY_IMAGE_LIMIT_MAX: u32 = 100;
+
+/// Optional filters for paged Civitai model search.
+pub struct ModelsSearchParams<'a> {
+    pub query: &'a str,
+    pub limit: u32,
+    pub types: &'a [&'a str],
+    pub nsfw: bool,
+    pub sort: Option<&'a str>,
+    pub period: Option<&'a str>,
+    pub base_models: Option<&'a str>,
+    pub cursor: Option<&'a str>,
+}
+
+/// One page from `GET /api/v1/models` (search).
+#[derive(Debug, Clone)]
+pub struct ModelsSearchPage {
+    pub items: Vec<CivitaiModelCard>,
+    pub next_cursor: Option<String>,
+}
 
 impl CivitaiClient {
     pub fn new(api_key: impl Into<String>) -> Self {
@@ -168,8 +188,19 @@ impl CivitaiClient {
         limit: u32,
         nsfw: bool,
     ) -> Result<Vec<CivitaiModelCard>> {
-        self.search_types(query, limit, DEFAULT_SEARCH_TYPES, nsfw)
-            .await
+        Ok(self
+            .search_types_page(&ModelsSearchParams {
+                query,
+                limit,
+                types: DEFAULT_SEARCH_TYPES,
+                nsfw,
+                sort: None,
+                period: None,
+                base_models: None,
+                cursor: None,
+            })
+            .await?
+            .items)
     }
 
     /// Search Civitai, optionally restricting to `types` (passed as repeated `types=` params).
@@ -181,12 +212,33 @@ impl CivitaiClient {
         types: &[&str],
         nsfw: bool,
     ) -> Result<Vec<CivitaiModelCard>> {
+        Ok(self
+            .search_types_page(&ModelsSearchParams {
+                query,
+                limit,
+                types,
+                nsfw,
+                sort: None,
+                period: None,
+                base_models: None,
+                cursor: None,
+            })
+            .await?
+            .items)
+    }
+
+    /// Paged Civitai model search (cursor + sort / period / baseModels).
+    pub async fn search_types_page(
+        &self,
+        params: &ModelsSearchParams<'_>,
+    ) -> Result<ModelsSearchPage> {
         if !self.configured() {
             return Err(anyhow!(
                 "Civitai API key not set — add it in Freya Settings or CIVITAI_API_KEY"
             ));
         }
-        let url = models_search_url(query, limit, types, nsfw);
+        let limit = params.limit.clamp(1, COMMUNITY_IMAGE_LIMIT_MAX);
+        let url = models_search_url(params);
         let v = self.get_json(&url).await.context("civitai search")?;
         let mut out = Vec::new();
         if let Some(items) = v.get("items").and_then(|i| i.as_array()) {
@@ -194,7 +246,11 @@ impl CivitaiClient {
                 out.push(parse_model_card(item, false));
             }
         }
-        Ok(out)
+        let (next_cursor, _) = images_next(&v);
+        Ok(ModelsSearchPage {
+            items: out,
+            next_cursor,
+        })
     }
 
     /// Full model detail (+ related checkpoints for non-checkpoint assets when baseModel is known).
@@ -2168,18 +2224,41 @@ fn image_size(item: &Value) -> Option<String> {
 /// Civitai `GET /api/v1/models` search URL on `civitai.com` (same catalog as `civitai.red`).
 /// Always sends `nsfw`: their default is false, which drops mature models from search
 /// even when `GET /models/{id}` still returns them.
-fn models_search_url(query: &str, limit: u32, types: &[&str], nsfw: bool) -> String {
+/// With a non-empty `query`, paging must use `cursor` (not `page`).
+fn models_search_url(params: &ModelsSearchParams<'_>) -> String {
+    let limit = params.limit.clamp(1, COMMUNITY_IMAGE_LIMIT_MAX);
     let mut url = format!(
-        "https://civitai.com/api/v1/models?limit={limit}&nsfw={}&query={}",
-        if nsfw { "true" } else { "false" },
-        urlencoding_lite(query)
+        "https://civitai.com/api/v1/models?limit={limit}&nsfw={}",
+        if params.nsfw { "true" } else { "false" },
     );
-    for t in types {
+    let q = params.query.trim();
+    if !q.is_empty() {
+        url.push_str("&query=");
+        url.push_str(&urlencoding_lite(q));
+    }
+    for t in params.types {
         let trimmed = t.trim();
         if !trimmed.is_empty() {
             url.push_str("&types=");
             url.push_str(&urlencoding_lite(trimmed));
         }
+    }
+    if let Some(sort) = params.sort.map(str::trim).filter(|s| !s.is_empty()) {
+        url.push_str("&sort=");
+        url.push_str(&urlencoding_lite(sort));
+    }
+    if let Some(period) = params.period.map(str::trim).filter(|s| !s.is_empty()) {
+        url.push_str("&period=");
+        url.push_str(&urlencoding_lite(period));
+    }
+    if let Some(base) = params.base_models.map(str::trim).filter(|s| !s.is_empty()) {
+        // Civitai accepts repeated baseModels=; send one family string like related_checkpoints.
+        url.push_str("&baseModels=");
+        url.push_str(&urlencoding_lite(base));
+    }
+    if let Some(cursor) = clean_image_cursor(params.cursor) {
+        url.push_str("&cursor=");
+        url.push_str(&urlencoding_lite(&cursor));
     }
     url
 }
@@ -2326,17 +2405,60 @@ mod tests {
 
     #[test]
     fn search_url_sends_nsfw_from_show_nsfw() {
-        let off = models_search_url("WAI-illustrious", 12, &["Checkpoint"], false);
+        let off = models_search_url(&ModelsSearchParams {
+            query: "WAI-illustrious",
+            limit: 12,
+            types: &["Checkpoint"],
+            nsfw: false,
+            sort: None,
+            period: None,
+            base_models: None,
+            cursor: None,
+        });
         assert!(off.starts_with("https://civitai.com/api/v1/models?"));
         assert!(off.contains("nsfw=false"));
         assert!(!off.contains("nsfw=true"));
         assert!(off.contains("types=Checkpoint"));
         assert!(off.contains("query=WAI-illustrious"));
-        let on = models_search_url("WAI-illustrious", 12, &["Checkpoint"], true);
+        let on = models_search_url(&ModelsSearchParams {
+            query: "WAI-illustrious",
+            limit: 12,
+            types: &["Checkpoint"],
+            nsfw: true,
+            sort: None,
+            period: None,
+            base_models: None,
+            cursor: None,
+        });
         assert!(on.contains("nsfw=true"));
         assert!(!on.contains("nsfw=false"));
-        let spaced = models_search_url("WAI illustrious", 12, &["Checkpoint"], true);
+        let spaced = models_search_url(&ModelsSearchParams {
+            query: "WAI illustrious",
+            limit: 12,
+            types: &["Checkpoint"],
+            nsfw: true,
+            sort: None,
+            period: None,
+            base_models: None,
+            cursor: None,
+        });
         assert!(spaced.contains("query=WAI%20illustrious"));
+        let filtered = models_search_url(&ModelsSearchParams {
+            query: "mist",
+            limit: 20,
+            types: &["LORA", "LoCon"],
+            nsfw: false,
+            sort: Some("Most Downloaded"),
+            period: Some("Month"),
+            base_models: Some("SDXL 1.0"),
+            cursor: Some("abc|123"),
+        });
+        assert!(filtered.contains("sort=Most%20Downloaded"));
+        assert!(filtered.contains("period=Month"));
+        assert!(filtered.contains("baseModels=SDXL%201.0"));
+        assert!(filtered.contains("cursor=abc%7C123"));
+        assert!(filtered.contains("types=LORA"));
+        assert!(filtered.contains("types=LoCon"));
     }
 
     #[test]

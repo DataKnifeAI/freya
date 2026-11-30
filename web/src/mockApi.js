@@ -2803,6 +2803,14 @@ export async function mockApi(path, opts = {}) {
     }
     const q = (url.searchParams.get("q") || "").toLowerCase();
     const typesRaw = (url.searchParams.get("types") || "").trim();
+    const baseModel = (url.searchParams.get("baseModels") || "").trim().toLowerCase();
+    const sort = (url.searchParams.get("sort") || "Most Downloaded").trim();
+    const limitRaw = Number(url.searchParams.get("limit") || 20);
+    const limit = Math.min(100, Math.max(1, Number.isFinite(limitRaw) ? Math.round(limitRaw) : 20));
+    const cursorRaw = (url.searchParams.get("cursor") || "").trim();
+    const offset = cursorRaw.startsWith("off:")
+      ? Math.max(0, Number(cursorRaw.slice(4)) || 0)
+      : 0;
     const typeFilter = typesRaw
       ? new Set(
           typesRaw
@@ -2813,20 +2821,38 @@ export async function mockApi(path, opts = {}) {
       : null;
     const inType = (c) =>
       typeFilter ? typeFilter.has(String(c.modelType || "").toLowerCase()) : isFreyaAssetType(c.modelType);
-    const matched = CIVITAI_CATALOG.filter(
+    const inBase = (c) =>
+      !baseModel || String(c.baseModel || "").toLowerCase().includes(baseModel);
+    let matched = CIVITAI_CATALOG.filter(
       (c) =>
         inType(c) &&
+        inBase(c) &&
         (!q ||
           c.name.toLowerCase().includes(q) ||
           c.modelType.toLowerCase().includes(q) ||
           (c.tags || []).some((t) => t.includes(q)) ||
           q.split(/\s+/).some((w) => w && (c.tags || []).some((t) => t.includes(w)))),
-    ).sort((a, b) => assetTypeRank(a.modelType) - assetTypeRank(b.modelType));
-    const fallback = CIVITAI_CATALOG.filter(inType).sort(
-      (a, b) => assetTypeRank(a.modelType) - assetTypeRank(b.modelType),
     );
-    const items = (matched.length ? matched : fallback).map(catalogPublic);
-    return { items };
+    if (!matched.length) matched = CIVITAI_CATALOG.filter((c) => inType(c) && inBase(c));
+    matched = matched.slice().sort((a, b) => {
+      if (sort === "Newest") {
+        return String(b.createdAt || "").localeCompare(String(a.createdAt || ""));
+      }
+      if (sort === "Highest Rated") {
+        const ra = Number(a.stats?.thumbsUpCount) || 0;
+        const rb = Number(b.stats?.thumbsUpCount) || 0;
+        if (ra !== rb) return rb - ra;
+      } else {
+        const da = Number(a.stats?.downloadCount) || 0;
+        const db = Number(b.stats?.downloadCount) || 0;
+        if (da !== db) return db - da;
+      }
+      return assetTypeRank(a.modelType) - assetTypeRank(b.modelType);
+    });
+    const page = matched.slice(offset, offset + limit).map(catalogPublic);
+    const nextOff = offset + page.length;
+    const nextCursor = nextOff < matched.length ? `off:${nextOff}` : null;
+    return { items: page, nextCursor };
   }
 
   {

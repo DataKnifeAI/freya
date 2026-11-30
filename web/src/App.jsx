@@ -25,15 +25,18 @@ const THEME_STORAGE_KEY = "freya.theme";
 const TAB_STORAGE_KEY = "freya.tab";
 /** Top-level Studio tabs (nav + restore must stay in sync). */
 const STUDIO_TABS = [
-  "agent",
   "gallery",
+  "agent",
   "metrics",
   "help",
   "guidelines",
   "models",
   "worker",
   "settings",
+  "admin",
 ];
+/** Admin tab is gated to signed-in sessions (see tab nav). */
+const ADMIN_TAB = "admin";
 
 /** Empty Auto fallbacks → API uses Privacy/Alignment built-in matrix. */
 const EMPTY_AUTO_FALLBACKS = {
@@ -214,7 +217,62 @@ const CIVITAI_SUBVIEW_STORAGE_KEY = "freya.civitaiSubview";
 const CIVITAI_SUBVIEWS = ["search", "favorites", "installed", "downloads"];
 /** Debounce for Civitai search-as-you-type (ms). */
 const CIVITAI_SEARCH_DEBOUNCE_MS = 350;
-const CIVITAI_SEARCH_TYPES = "LORA,LoCon,DoRA,Checkpoint,TextualInversion,VAE";
+const CIVITAI_SEARCH_TYPES = "LORA,LoCon,DoRA,LyCORIS,Checkpoint,TextualInversion,VAE";
+const CIVITAI_SEARCH_TYPE_CHIPS = [
+  { id: "LORA", label: "LORA" },
+  { id: "LoCon", label: "LoCon" },
+  { id: "DoRA", label: "DoRA" },
+  { id: "LyCORIS", label: "LyCORIS" },
+  { id: "Checkpoint", label: "Checkpoint" },
+  { id: "TextualInversion", label: "TI" },
+  { id: "VAE", label: "VAE" },
+];
+const CIVITAI_SEARCH_SORTS = [
+  { id: "Most Downloaded", label: "Most Downloaded" },
+  { id: "Highest Rated", label: "Highest Rated" },
+  { id: "Newest", label: "Newest" },
+];
+const CIVITAI_SEARCH_PERIODS = [
+  { id: "AllTime", label: "All time" },
+  { id: "Year", label: "Year" },
+  { id: "Month", label: "Month" },
+  { id: "Week", label: "Week" },
+  { id: "Day", label: "Day" },
+];
+/** Page size for Agent → Search infinite scroll (cap is freya.civitaiSearchLimit). */
+const CIVITAI_SEARCH_PAGE_SIZE = 20;
+const CIVITAI_SEARCH_LIMIT_KEY = "freya.civitaiSearchLimit";
+const CIVITAI_SEARCH_LIMIT_DEFAULT = 100;
+const CIVITAI_SEARCH_LIMIT_MIN = 1;
+const CIVITAI_SEARCH_LIMIT_MAX = 100;
+
+function readCivitaiSearchLimit() {
+  try {
+    const n = Number(localStorage.getItem(CIVITAI_SEARCH_LIMIT_KEY));
+    if (Number.isFinite(n)) {
+      return Math.min(
+        CIVITAI_SEARCH_LIMIT_MAX,
+        Math.max(CIVITAI_SEARCH_LIMIT_MIN, Math.round(n)),
+      );
+    }
+  } catch {
+    /* ignore */
+  }
+  return CIVITAI_SEARCH_LIMIT_DEFAULT;
+}
+
+function persistCivitaiSearchLimit(n) {
+  const clamped = Math.min(
+    CIVITAI_SEARCH_LIMIT_MAX,
+    Math.max(CIVITAI_SEARCH_LIMIT_MIN, Math.round(Number(n) || CIVITAI_SEARCH_LIMIT_DEFAULT)),
+  );
+  try {
+    localStorage.setItem(CIVITAI_SEARCH_LIMIT_KEY, String(clamped));
+  } catch {
+    /* ignore */
+  }
+  return clamped;
+}
 /** Local freya-worker / freya-local-worker defaults (see .env.example, docs/LOCAL.md). */
 const DEFAULT_WORKER_HOST = "localhost";
 const DEFAULT_WORKER_PORT = "8091";
@@ -1013,6 +1071,8 @@ function ensureSelectedOption(list, id) {
 
 const emptySession = () => ({
   goal: "",
+  subject: "",
+  summary: "",
   pinnedLoras: [],
   turns: [],
   messages: [],
@@ -1062,8 +1122,12 @@ function normalizeSession(raw) {
         return out;
       });
   }
+  const subject = typeof raw.subject === "string" ? raw.subject.trim() : "";
+  const summary = typeof raw.summary === "string" ? raw.summary.trim() : "";
   return {
     goal: raw.goal || "",
+    subject,
+    summary,
     pinnedLoras,
     turns,
     messages,
@@ -1075,10 +1139,59 @@ function makeSessionId() {
   return `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
+/** Short subject + one-line summary from goal/prompt (until AI fills them). */
+function deriveSessionSubjectSummary(text) {
+  const raw = String(text || "").trim().replace(/\s+/g, " ");
+  if (!raw) return { subject: "", summary: "" };
+  const words = raw.split(" ");
+  let subject;
+  if (words.length <= 6) {
+    subject = raw.length > 40 ? `${raw.slice(0, 40).trim()}…` : raw;
+  } else {
+    subject = words.slice(0, 5).join(" ");
+    if (subject.length > 40) subject = `${subject.slice(0, 40).trim()}…`;
+  }
+  const remainder = raw.slice(subject.replace(/…$/, "").length).replace(/^[\s—\-–,.:;]+/, "").trim();
+  let summary = remainder || raw;
+  if (summary.length > 72) summary = `${summary.slice(0, 72).trim()}…`;
+  return { subject, summary };
+}
+
+function sessionSubjectSummary(prompt, session) {
+  const storedSubject = (session?.subject || "").trim();
+  const storedSummary = (session?.summary || "").trim();
+  if (storedSubject) {
+    return {
+      subject: storedSubject,
+      summary: storedSummary,
+      tooltip: storedSummary ? `${storedSubject} — ${storedSummary}` : storedSubject,
+    };
+  }
+  const derived = deriveSessionSubjectSummary(session?.goal || prompt || "");
+  if (!derived.subject) {
+    return { subject: "Untitled session", summary: "", tooltip: "Untitled session" };
+  }
+  return {
+    subject: derived.subject,
+    summary: derived.summary,
+    tooltip: derived.summary
+      ? `${derived.subject} — ${derived.summary}`
+      : derived.subject,
+  };
+}
+
+/** List title (clamped in CSS); prefer stored subject, else derived. */
 function sessionTitleFrom(prompt, session) {
-  const raw = (session?.goal || prompt || "").trim().replace(/\s+/g, " ");
-  if (!raw) return "Untitled session";
-  return raw.length > 52 ? `${raw.slice(0, 52)}…` : raw;
+  return sessionSubjectSummary(prompt, session).subject;
+}
+
+/** Fill subject/summary once when goal lands or first assistant reply arrives. */
+function withSessionSubjectSummary(session, promptHint) {
+  const prev = session && typeof session === "object" ? session : emptySession();
+  if ((prev.subject || "").trim()) return prev;
+  const derived = deriveSessionSubjectSummary(prev.goal || promptHint || "");
+  if (!derived.subject) return prev;
+  return { ...prev, subject: derived.subject, summary: derived.summary };
 }
 
 function sessionImageCount(entry) {
@@ -1108,6 +1221,8 @@ function relativeTime(iso) {
 
 function SessionRow({
   title,
+  summary,
+  tooltip,
   updatedAt,
   createdAt,
   imageCount,
@@ -1128,12 +1243,16 @@ function SessionRow({
         role="option"
         aria-selected={active}
         className={`session-item${active ? " active" : ""}`}
+        title={tooltip || title}
         onClick={() => {
           onCancelDelete();
           onOpen();
         }}
       >
-        <span className="session-item-title">{title}</span>
+        <span className="session-item-title" title={tooltip || title}>
+          {title}
+        </span>
+        {summary ? <span className="session-item-summary">{summary}</span> : null}
         <span className="session-item-meta">
           <time dateTime={updatedAt || createdAt}>{relativeTime(updatedAt || createdAt)}</time>
           {imageCount > 0 && (
@@ -1874,10 +1993,11 @@ const IconStar = ({ filled = false }) => (
     <path d="m12 3.2 2.4 4.9 5.4.8-3.9 3.8.9 5.4L12 15.6 7.2 18.1l.9-5.4-3.9-3.8 5.4-.8L12 3.2z" />
   </Svg>
 );
+/** Thumbtack — session pin (not a pushpin/needle). */
 const IconPin = () => (
   <Svg>
-    <path d="M15 4.5 19.5 9l-4 1.5L9 17l-2-2 6.5-6.5L15 4.5z" />
-    <path d="m9 17-5 5" />
+    <path d="M12 3.5c-1.6 0-2.9 1.2-2.9 2.8 0 1.1.6 2.1 1.5 2.5V14l-3.2 3.2c-.3.3-.1.8.3.8h8.6c.4 0 .6-.5.3-.8L13.4 14V8.8c.9-.4 1.5-1.4 1.5-2.5C14.9 4.7 13.6 3.5 12 3.5z" />
+    <path d="M12 17.5v3" />
   </Svg>
 );
 const IconDownload = () => (
@@ -1925,6 +2045,12 @@ const IconRemix = () => (
   <Svg>
     <path d="M6 18H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v2" />
     <path d="M14 4l4 4-8 8H6v-4l8-8z" />
+  </Svg>
+);
+/** Open gallery / image detail without selecting via the thumbnail. */
+const IconExpand = () => (
+  <Svg>
+    <path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5" />
   </Svg>
 );
 
@@ -2002,6 +2128,57 @@ function groupInstalledAssets(assets) {
     if (!order.includes(id) && items.length) {
       out.push({ id, title: id.charAt(0).toUpperCase() + id.slice(1), items });
     }
+  }
+  return out;
+}
+
+function assetSearchHaystack(item) {
+  return [
+    item?.name,
+    item?.baseModel,
+    item?.modelType,
+    item?.kind,
+    item?.triggerWord,
+    item?.path,
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+}
+
+function filterSortLibraryItems(items, { query = "", type = "all", sort = "recent", mode = "favorites" } = {}) {
+  const q = String(query || "").trim().toLowerCase();
+  let out = (items || []).slice();
+  if (type && type !== "all") {
+    if (mode === "favorites") {
+      out = out.filter((item) => favoriteTypeId(item) === type);
+    } else {
+      out = out.filter((item) => installedSectionId(item) === type);
+    }
+  }
+  if (q) out = out.filter((item) => assetSearchHaystack(item).includes(q));
+  const nameCmp = (a, b) =>
+    String(a?.name || "").localeCompare(String(b?.name || ""), undefined, { sensitivity: "base" });
+  if (sort === "name") {
+    out.sort(nameCmp);
+  } else if (sort === "downloads") {
+    out.sort((a, b) => {
+      const da = Number(a?.stats?.downloadCount);
+      const db = Number(b?.stats?.downloadCount);
+      const hasA = Number.isFinite(da);
+      const hasB = Number.isFinite(db);
+      if (hasA && hasB && da !== db) return db - da;
+      if (hasA !== hasB) return hasA ? -1 : 1;
+      return nameCmp(a, b);
+    });
+  } else {
+    // recently added — favoritedAt / keep list order (newest first for favorites)
+    out.sort((a, b) => {
+      const ta = Date.parse(a?.favoritedAt || a?.installedAt || a?.updatedAt || "") || 0;
+      const tb = Date.parse(b?.favoritedAt || b?.installedAt || b?.updatedAt || "") || 0;
+      if (ta !== tb) return tb - ta;
+      return 0;
+    });
   }
   return out;
 }
@@ -3187,6 +3364,17 @@ export default function App() {
   const [workerStats, setWorkerStats] = useState(null);
   const [workerCtlBusy, setWorkerCtlBusy] = useState(false);
   const [civitaiQ, setCivitaiQ] = useState("");
+  const [civitaiSearchTypes, setCivitaiSearchTypes] = useState(() =>
+    CIVITAI_SEARCH_TYPES.split(","),
+  );
+  const [civitaiSearchSort, setCivitaiSearchSort] = useState("Most Downloaded");
+  const [civitaiSearchPeriod, setCivitaiSearchPeriod] = useState("AllTime");
+  const [civitaiSearchBase, setCivitaiSearchBase] = useState("");
+  const [civitaiSearchLimit, setCivitaiSearchLimit] = useState(readCivitaiSearchLimit);
+  const [civitaiSearchMore, setCivitaiSearchMore] = useState(false);
+  const civitaiSearchSentinelRef = useRef(null);
+  const civitaiSearchPagerRef = useRef({ key: "", cursor: null, done: true });
+  const civitaiSearchFlightRef = useRef(false);
   const installedFingerprintRef = useRef("");
   const localCheckpointsFpRef = useRef("");
   const downloadJobsFingerprintRef = useRef("");
@@ -3194,6 +3382,12 @@ export default function App() {
   const enrichTimerRef = useRef(null);
   const lastSucceededJobIdsRef = useRef(new Set());
   const [civitaiItems, setCivitaiItems] = useState([]);
+  const [favoritesQuery, setFavoritesQuery] = useState("");
+  const [favoritesTypeFilter, setFavoritesTypeFilter] = useState("all");
+  const [favoritesSort, setFavoritesSort] = useState("recent");
+  const [installedQuery, setInstalledQuery] = useState("");
+  const [installedTypeFilter, setInstalledTypeFilter] = useState("all");
+  const [installedSort, setInstalledSort] = useState("recent");
   const [civitaiSubview, setCivitaiSubviewState] = useState(readStoredCivitaiSubview);
   /** Agent tab: suggestions table, Meta, or a Civitai library subview (search stays typed). */
   const [agentFocus, setAgentFocus] = useState("suggestions");
@@ -3414,12 +3608,16 @@ export default function App() {
       ...(prev || {}),
       id,
       title: sessionTitleFrom(prompt, session),
+      subject: (session.subject || "").trim() || sessionTitleFrom(prompt, session),
+      summary: (session.summary || "").trim() || sessionSubjectSummary(prompt, session).summary,
       createdAt: prev?.createdAt || now,
       updatedAt: now,
       archived: !!prev?.archived,
       prompt,
       session: {
         goal: session.goal || "",
+        subject: session.subject || "",
+        summary: session.summary || "",
         pinnedLoras: session.pinnedLoras || [],
         turns: session.turns || [],
         messages: session.messages || [],
@@ -4003,6 +4201,8 @@ export default function App() {
                 item.civitaiUrl ||
                 (civitaiId ? `https://civitai.com/models/${civitaiId}` : null),
               trainedWords: item.trainedWords,
+              stats: item.stats || null,
+              favoritedAt: new Date().toISOString(),
             },
             ...prev,
           ]).slice(0, 200);
@@ -4671,25 +4871,28 @@ export default function App() {
 
   const pushTurn = (text, artifactIds = []) => {
     const at = new Date().toISOString();
-    setSession((prev) => ({
-      ...prev,
-      goal: prev.goal || text,
-      turns: [{ prompt: text, at, artifactIds }, ...(prev.turns || [])].slice(0, 12),
-      messages: [
-        ...(prev.messages || []),
-        { role: "user", content: text, at },
-        ...(artifactIds?.length
-          ? [
-              {
-                role: "assistant",
-                content: `Generated ${artifactIds.length} image${artifactIds.length === 1 ? "" : "s"}.`,
-                at,
-                artifactIds,
-              },
-            ]
-          : []),
-      ].slice(-40),
-    }));
+    setSession((prev) => {
+      const next = {
+        ...prev,
+        goal: prev.goal || text,
+        turns: [{ prompt: text, at, artifactIds }, ...(prev.turns || [])].slice(0, 12),
+        messages: [
+          ...(prev.messages || []),
+          { role: "user", content: text, at },
+          ...(artifactIds?.length
+            ? [
+                {
+                  role: "assistant",
+                  content: `Generated ${artifactIds.length} image${artifactIds.length === 1 ? "" : "s"}.`,
+                  at,
+                  artifactIds,
+                },
+              ]
+            : []),
+        ].slice(-40),
+      };
+      return withSessionSubjectSummary(next, text);
+    });
   };
 
   const appendMessages = (...msgs) => {
@@ -4948,14 +5151,21 @@ export default function App() {
     });
 
     if (artifactIds.length) {
-      setSession((prev) => ({
-        ...prev,
-        goal: prev.goal || userText,
-        turns: [
-          { prompt: userText, at, artifactIds },
-          ...(prev.turns || []),
-        ].slice(0, 12),
-      }));
+      setSession((prev) =>
+        withSessionSubjectSummary(
+          {
+            ...prev,
+            goal: prev.goal || userText,
+            turns: [
+              { prompt: userText, at, artifactIds },
+              ...(prev.turns || []),
+            ].slice(0, 12),
+          },
+          userText,
+        ),
+      );
+    } else {
+      setSession((prev) => withSessionSubjectSummary(prev, userText));
     }
 
     if (
@@ -5020,7 +5230,9 @@ export default function App() {
       if (!extra.confirm) {
         const at = new Date().toISOString();
         appendMessages({ role: "user", content: userText, at });
-        setSession((prev) => ({ ...prev, goal: prev.goal || userText }));
+        setSession((prev) =>
+          withSessionSubjectSummary({ ...prev, goal: prev.goal || userText }, userText),
+        );
         setPrompt("");
       }
       const data = await postChat(chatBody(userText, extra), (status) => {
@@ -6162,42 +6374,118 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- intentional: debounce key paste only
   }, [openrouterKey, civitaiKey]);
 
+  const civitaiSearchKey = [
+    civitaiQ.trim(),
+    [...civitaiSearchTypes].sort().join(","),
+    civitaiSearchSort,
+    civitaiSearchPeriod,
+    civitaiSearchBase.trim(),
+    civitaiSearchLimit,
+  ].join("|");
+
   const searchCivitai = async (opts = {}) => {
     const q = String(opts.query ?? civitaiQ).trim();
     const immediate = Boolean(opts.immediate);
+    const append = Boolean(opts.append);
+    const cursor = opts.cursor || null;
+    const types =
+      (Array.isArray(opts.types) ? opts.types : civitaiSearchTypes).filter(Boolean).join(",") ||
+      CIVITAI_SEARCH_TYPES;
+    const sort = opts.sort ?? civitaiSearchSort;
+    const period = opts.period ?? civitaiSearchPeriod;
+    const baseModels = String(opts.baseModels ?? civitaiSearchBase).trim();
+    const cap = Math.min(
+      CIVITAI_SEARCH_LIMIT_MAX,
+      Math.max(CIVITAI_SEARCH_LIMIT_MIN, Number(opts.limit ?? civitaiSearchLimit) || CIVITAI_SEARCH_LIMIT_DEFAULT),
+    );
+    const key = opts.key || civitaiSearchKey;
 
     if (!q) {
       const pending = civitaiAbortRef.current;
       civitaiAbortRef.current = null;
       pending?.abort();
       lastCivitaiSearchQRef.current = "";
+      civitaiSearchPagerRef.current = { key: "", cursor: null, done: true };
       setCivitaiItems([]);
       setBusy(false);
+      setCivitaiSearchMore(false);
       return;
     }
-    // Skip redundant debounced searches; Enter/button always re-runs.
-    if (!immediate && q === lastCivitaiSearchQRef.current) return;
+    // Skip redundant debounced first-page searches; Enter/button always re-runs.
+    if (!immediate && !append && q === lastCivitaiSearchQRef.current && key === civitaiSearchPagerRef.current.key) {
+      return;
+    }
 
-    civitaiAbortRef.current?.abort();
+    if (!append) {
+      civitaiAbortRef.current?.abort();
+      civitaiSearchPagerRef.current = { key, cursor: null, done: true };
+    }
     const ac = new AbortController();
-    civitaiAbortRef.current = ac;
+    if (!append) civitaiAbortRef.current = ac;
+    civitaiSearchFlightRef.current = true;
 
-    setBusy(true);
-    setError("");
+    const already = append
+      ? Number(opts.already) >= 0
+        ? Number(opts.already)
+        : civitaiItems.length
+      : 0;
+    const pageLimit = Math.min(CIVITAI_SEARCH_PAGE_SIZE, Math.max(1, cap - already));
+    if (pageLimit <= 0) {
+      civitaiSearchPagerRef.current = { key, cursor: null, done: true };
+      civitaiSearchFlightRef.current = false;
+      setCivitaiSearchMore(false);
+      return;
+    }
+
+    if (append) setCivitaiSearchMore(true);
+    else {
+      setBusy(true);
+      setError("");
+    }
     try {
-      // Default Freya types on the API; pass explicitly so mock + live stay aligned.
-      const data = await api(
-        `/v1/civitai/search?q=${encodeURIComponent(q)}&limit=12&types=${encodeURIComponent(CIVITAI_SEARCH_TYPES)}`,
-        { signal: ac.signal },
-      );
+      const params = new URLSearchParams();
+      params.set("q", q);
+      params.set("limit", String(pageLimit));
+      params.set("types", types);
+      if (sort) params.set("sort", sort);
+      if (period) params.set("period", period);
+      if (baseModels) params.set("baseModels", baseModels);
+      if (cursor) params.set("cursor", cursor);
+      const data = await api(`/v1/civitai/search?${params}`, { signal: ac.signal });
       if (ac.signal.aborted) return;
-      setCivitaiItems(data.items || []);
+      if (civitaiSearchPagerRef.current.key && append && civitaiSearchPagerRef.current.key !== key) {
+        return;
+      }
+      const incoming = data.items || [];
+      setCivitaiItems((prev) => {
+        const merged = append ? [...prev, ...incoming] : incoming;
+        const seen = new Set();
+        const out = [];
+        for (const item of merged) {
+          const id = item?.id != null ? `id:${item.id}` : loraKey(item);
+          if (seen.has(id)) continue;
+          seen.add(id);
+          out.push(item);
+          if (out.length >= cap) break;
+        }
+        return out;
+      });
+      const nextCursor = data.nextCursor ? String(data.nextCursor) : "";
+      const reachedCap = already + incoming.length >= cap;
+      civitaiSearchPagerRef.current = {
+        key,
+        cursor: nextCursor || null,
+        done: !nextCursor || reachedCap || incoming.length === 0,
+      };
       lastCivitaiSearchQRef.current = q;
     } catch (e) {
       if (e?.name === "AbortError" || ac.signal.aborted) return;
-      setError(e.message);
+      if (!append) setError(e.message);
+      civitaiSearchPagerRef.current = { ...civitaiSearchPagerRef.current, done: true };
     } finally {
-      if (civitaiAbortRef.current === ac) {
+      civitaiSearchFlightRef.current = false;
+      setCivitaiSearchMore(false);
+      if (!append && civitaiAbortRef.current === ac) {
         civitaiAbortRef.current = null;
         setBusy(false);
       }
@@ -6213,17 +6501,46 @@ export default function App() {
       civitaiAbortRef.current = null;
       pending?.abort();
       lastCivitaiSearchQRef.current = "";
+      civitaiSearchPagerRef.current = { key: "", cursor: null, done: true };
       setCivitaiItems([]);
       setBusy(false);
       return;
     }
-    if (q === lastCivitaiSearchQRef.current) return;
     const t = setTimeout(() => {
-      searchCivitai({ query: q });
+      civitaiSearchPagerRef.current = { key: civitaiSearchKey, cursor: null, done: true };
+      searchCivitai({ query: q, immediate: true, key: civitaiSearchKey });
     }, CIVITAI_SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- intentional: debounce on query/tab only
-  }, [civitaiQ, tab, agentFocus]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- intentional: debounce on query/filters/tab
+  }, [civitaiQ, civitaiSearchKey, tab, agentFocus]);
+
+  // Infinite scroll for Agent → Search (same sentinel pattern as community gallery).
+  useEffect(() => {
+    if (tab !== "agent" || agentFocus !== "search") return undefined;
+    const sentinel = civitaiSearchSentinelRef.current;
+    if (!sentinel) return undefined;
+    const root = sentinel.closest(".pane");
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((entry) => entry.isIntersecting)) return;
+        const pager = civitaiSearchPagerRef.current;
+        if (pager.key !== civitaiSearchKey || pager.done || civitaiSearchFlightRef.current) return;
+        if (!pager.cursor) return;
+        if (civitaiItems.length >= civitaiSearchLimit) return;
+        void searchCivitai({
+          append: true,
+          cursor: pager.cursor,
+          key: civitaiSearchKey,
+          immediate: true,
+          already: civitaiItems.length,
+        });
+      },
+      { root: root || null, rootMargin: "320px" },
+    );
+    io.observe(sentinel);
+    return () => io.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, agentFocus, civitaiSearchKey, civitaiItems.length, busy, civitaiSearchLimit]);
 
   useEffect(() => {
     if (tab !== "agent") return;
@@ -6514,6 +6831,9 @@ export default function App() {
     const row = layout === "row";
     const canOpenGallery =
       resolveCivitaiModelId(item) != null || Number(item.versionId || item.modelVersionId) > 0;
+    const href = civitaiModelPageUrl(item);
+    const nsfwLink = modelPageIsNsfw(item);
+    const linkHost = nsfwLink ? "civitai.red" : "civitai.com";
     return (
       <article
         key={cardKey}
@@ -6550,15 +6870,21 @@ export default function App() {
           {item.triggerWord ? <p>trigger: {item.triggerWord}</p> : null}
         </div>
         <div className="row lora-card-actions">
-          <button
-            type="button"
-            className={`${favorited ? "primary" : "ghost"} icon-btn`}
-            title={favorited ? "Remove from favorites" : "Save to favorites library"}
-            aria-label={favorited ? "Unfavorite" : "Favorite"}
-            onClick={() => toggleFavorite(item)}
-          >
-            <IconStar filled={favorited} />
-          </button>
+          {href ? (
+            <a
+              className={`ghost icon-btn civitai-open-link ${
+                nsfwLink ? "civitai-link-nsfw" : "civitai-link-sfw"
+              }`}
+              href={href}
+              target="_blank"
+              rel="noreferrer"
+              title={`Open on ${linkHost}`}
+              aria-label={`Open on ${linkHost}`}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <IconExternal />
+            </a>
+          ) : null}
           {canOpenGallery ? (
             <button
               type="button"
@@ -6570,6 +6896,16 @@ export default function App() {
               <IconGallery />
             </button>
           ) : null}
+          <button
+            type="button"
+            className={`${favorited ? "primary" : "ghost"} icon-btn`}
+            title={favorited ? "Remove from favorites" : "Save to favorites library"}
+            aria-label={favorited ? "Unfavorite" : "Favorite"}
+            onClick={() => toggleFavorite(item)}
+          >
+            <IconStar filled={favorited} />
+          </button>
+          {renderInstallAction(item)}
           {pinnable || checkpoint ? (
             <button
               type="button"
@@ -6596,7 +6932,6 @@ export default function App() {
               <IconPin />
             </button>
           ) : null}
-          {renderInstallAction(item)}
         </div>
       </article>
     );
@@ -6921,7 +7256,7 @@ export default function App() {
     }
   };
 
-  const renderFreyaGalleryActions = (item) => {
+  const renderFreyaGalleryActions = (item, { showOpen = false } = {}) => {
     const id = item?.artifactId || item?.id;
     return (
       <>
@@ -6959,6 +7294,21 @@ export default function App() {
             <IconTrash />
           </button>
         ) : null}
+        {showOpen && id ? (
+          <button
+            type="button"
+            className="ghost icon-btn"
+            title="Open detail"
+            aria-label="Open detail"
+            onClick={(e) => {
+              e.stopPropagation();
+              selectGalleryPreview(item);
+              setGalleryDetail(galleryToResult(item) || item);
+            }}
+          >
+            <IconExpand />
+          </button>
+        ) : null}
       </>
     );
   };
@@ -6982,17 +7332,20 @@ export default function App() {
     const linkHost = nsfwLink ? "civitai.red" : "civitai.com";
     return (
       <>
-        <button
-          type="button"
-          className={`${isFavorite(detailModel) ? "primary" : "ghost"} icon-btn`}
-          title={
-            isFavorite(detailModel) ? "Remove from favorites" : "Save to favorites library"
-          }
-          aria-label={isFavorite(detailModel) ? "Unfavorite" : "Favorite"}
-          onClick={() => toggleFavorite(detailModel)}
-        >
-          <IconStar filled={isFavorite(detailModel)} />
-        </button>
+        {href ? (
+          <a
+            className={`ghost icon-btn civitai-open-link ${
+              nsfwLink ? "civitai-link-nsfw" : "civitai-link-sfw"
+            }`}
+            href={href}
+            target="_blank"
+            rel="noreferrer"
+            title={`Open on ${linkHost}`}
+            aria-label={`Open on ${linkHost}`}
+          >
+            <IconExternal />
+          </a>
+        ) : null}
         {resolveCivitaiModelId(detailModel) != null ||
         Number(detailSelectedVersion?.id ?? detailModel.versionId) > 0 ? (
           <button
@@ -7007,6 +7360,18 @@ export default function App() {
             <IconGallery />
           </button>
         ) : null}
+        <button
+          type="button"
+          className={`${isFavorite(detailModel) ? "primary" : "ghost"} icon-btn`}
+          title={
+            isFavorite(detailModel) ? "Remove from favorites" : "Save to favorites library"
+          }
+          aria-label={isFavorite(detailModel) ? "Unfavorite" : "Favorite"}
+          onClick={() => toggleFavorite(detailModel)}
+        >
+          <IconStar filled={isFavorite(detailModel)} />
+        </button>
+        {renderInstallAction(detailModel)}
         {isPinnableAsset(detailModel) || isCheckpointAsset(detailModel) ? (
           <button
             type="button"
@@ -7032,7 +7397,6 @@ export default function App() {
             <IconPin />
           </button>
         ) : null}
-        {renderInstallAction(detailModel)}
         {isCkpt ? (
           <button
             type="button"
@@ -7044,20 +7408,6 @@ export default function App() {
           >
             <IconPin />
           </button>
-        ) : null}
-        {href ? (
-          <a
-            className={`ghost icon-btn civitai-open-link ${
-              nsfwLink ? "civitai-link-nsfw" : "civitai-link-sfw"
-            }`}
-            href={href}
-            target="_blank"
-            rel="noreferrer"
-            title={`Open on ${linkHost}`}
-            aria-label={`Open on ${linkHost}`}
-          >
-            <IconExternal />
-          </a>
         ) : null}
       </>
     );
@@ -7073,9 +7423,46 @@ export default function App() {
       .join(", ");
     const linkTone = item.civitaiUrl ? civitaiLinkTone(item.civitaiUrl, item) : "sfw";
     const linkHost = linkTone === "nsfw" ? "civitai.red" : "civitai.com";
+    const needsInstall = installableMissing.length > 0;
     return (
       <>
-        {installableMissing.length > 0 ? (
+        {item.civitaiUrl ? (
+          <a
+            className={`ghost icon-btn civitai-open-link ${
+              linkTone === "nsfw" ? "civitai-link-nsfw" : "civitai-link-sfw"
+            }`}
+            href={item.civitaiUrl}
+            target="_blank"
+            rel="noreferrer"
+            title={`Open on ${linkHost}`}
+            aria-label={`Open on ${linkHost}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <IconExternal />
+          </a>
+        ) : null}
+        <MediaDownload
+          src={item.url || item.thumbnailUrl}
+          item={{ ...item, filename: communityImageFilename(item) }}
+          className="ghost icon-btn"
+          onError={(msg) => {
+            setCommunityNote("");
+            setCommunityErr(msg || "Download failed");
+          }}
+        />
+        <button
+          type="button"
+          className={`${saved ? "primary" : "ghost"} icon-btn`}
+          title={saved ? "Remove from image favorites" : "Favorite this image"}
+          aria-label={saved ? "Unfavorite image" : "Favorite image"}
+          onClick={(e) => {
+            e.stopPropagation();
+            toggleImageFavorite(item);
+          }}
+        >
+          <IconStar filled={saved} />
+        </button>
+        {needsInstall ? (
           <button
             type="button"
             className="ghost icon-btn"
@@ -7093,67 +7480,20 @@ export default function App() {
           >
             {queuing ? <IconSpinner /> : <IconInstall />}
           </button>
-        ) : null}
-        {item.civitaiUrl ? (
-          <a
-            className={`ghost icon-btn civitai-open-link ${
-              linkTone === "nsfw" ? "civitai-link-nsfw" : "civitai-link-sfw"
-            }`}
-            href={item.civitaiUrl}
-            target="_blank"
-            rel="noreferrer"
-            title={`Open on ${linkHost}`}
-            aria-label={`Open on ${linkHost}`}
-            onClick={(e) => e.stopPropagation()}
+        ) : (
+          <button
+            type="button"
+            className="ghost icon-btn"
+            title="Clear the composer, then fill prompt, negative prompt, and generation meta"
+            aria-label="Copy input"
+            onClick={(e) => {
+              e.stopPropagation();
+              void copyImageInput(item);
+            }}
           >
-            <IconExternal />
-          </a>
-        ) : null}
-        <button
-          type="button"
-          className={`${saved ? "primary" : "ghost"} icon-btn`}
-          title={saved ? "Remove from image favorites" : "Favorite this image"}
-          aria-label={saved ? "Unfavorite image" : "Favorite image"}
-          onClick={(e) => {
-            e.stopPropagation();
-            toggleImageFavorite(item);
-          }}
-        >
-          <IconStar filled={saved} />
-        </button>
-        <button
-          type="button"
-          className="ghost icon-btn"
-          title="Clear prompt, meta, and pinned LoRAs"
-          aria-label="Clear inputs"
-          onClick={(e) => {
-            e.stopPropagation();
-            void clearReproductionInputs();
-          }}
-        >
-          <IconClear />
-        </button>
-        <button
-          type="button"
-          className="ghost icon-btn"
-          title="Clear the composer, then fill prompt, negative prompt, and generation meta"
-          aria-label="Copy input"
-          onClick={(e) => {
-            e.stopPropagation();
-            void copyImageInput(item);
-          }}
-        >
-          <IconCopy />
-        </button>
-        <MediaDownload
-          src={item.url || item.thumbnailUrl}
-          item={{ ...item, filename: communityImageFilename(item) }}
-          className="ghost icon-btn"
-          onError={(msg) => {
-            setCommunityNote("");
-            setCommunityErr(msg || "Download failed");
-          }}
-        />
+            <IconCopy />
+          </button>
+        )}
       </>
     );
   };
@@ -7464,6 +7804,9 @@ export default function App() {
 
   const signedIn =
     mock || hasBrowserBearer() || !(authStatus?.authRequired || settings?.authRequired);
+  useEffect(() => {
+    if (tab === ADMIN_TAB && !signedIn) setTab("gallery");
+  }, [tab, signedIn]);
   const needsSignIn = !mock && !signedIn;
   const needsGuidelinesAck = signedIn && !guidelinesAcked;
   const openRouterOk =
@@ -7677,13 +8020,19 @@ export default function App() {
                 .filter((s) => !s.archived)
                 .map((s) => {
                   const active = s.id === activeSessionId;
-                  const title = active
-                    ? sessionTitleFrom(prompt, session)
-                    : s.title || sessionTitleFrom(s.prompt, s.session);
+                  const meta = active
+                    ? sessionSubjectSummary(prompt, session)
+                    : sessionSubjectSummary(s.prompt, {
+                        ...(s.session || {}),
+                        subject: s.subject || s.session?.subject,
+                        summary: s.summary || s.session?.summary,
+                      });
                   return (
                     <SessionRow
                       key={s.id}
-                      title={title}
+                      title={meta.subject}
+                      summary={meta.summary}
+                      tooltip={meta.tooltip}
                       updatedAt={s.updatedAt}
                       createdAt={s.createdAt}
                       imageCount={sessionImageCount(active ? { ...s, session, results: batchResults, result } : s)}
@@ -7720,13 +8069,19 @@ export default function App() {
                     .filter((s) => s.archived)
                     .map((s) => {
                       const active = s.id === activeSessionId;
-                      const title = active
-                        ? sessionTitleFrom(prompt, session)
-                        : s.title || sessionTitleFrom(s.prompt, s.session);
+                      const meta = active
+                        ? sessionSubjectSummary(prompt, session)
+                        : sessionSubjectSummary(s.prompt, {
+                            ...(s.session || {}),
+                            subject: s.subject || s.session?.subject,
+                            summary: s.summary || s.session?.summary,
+                          });
                       return (
                         <SessionRow
                           key={s.id}
-                          title={title}
+                          title={meta.subject}
+                          summary={meta.summary}
+                          tooltip={meta.tooltip}
                           updatedAt={s.updatedAt}
                           createdAt={s.createdAt}
                           imageCount={sessionImageCount(
@@ -8142,16 +8497,6 @@ export default function App() {
               <div className="compose-actions">
                 <button
                   type="button"
-                  className="ghost icon-btn"
-                  title="Clear prompt, meta, and pinned LoRAs"
-                  aria-label="Clear inputs"
-                  onClick={() => void clearReproductionInputs()}
-                >
-                  <IconClear />
-                  <span className="sr-only">Clear inputs</span>
-                </button>
-                <button
-                  type="button"
                   className={`ghost icon-btn sidebar-toggle${sidebarOpen ? " open" : ""}`}
                   aria-pressed={sidebarOpen}
                   aria-controls="freya-sessions"
@@ -8499,7 +8844,7 @@ export default function App() {
       )}
 
       <nav className="tabs" aria-label="Studio sections">
-        {STUDIO_TABS.map((t) => (
+        {STUDIO_TABS.filter((t) => t !== ADMIN_TAB || signedIn).map((t) => (
           <button
             key={t}
             className={tab === t ? "active" : "ghost"}
@@ -8519,7 +8864,7 @@ export default function App() {
                   galleryContext.modelVersionId
                     ? ` · version ${galleryContext.modelVersionId}`
                     : ""
-                }. Click an image for details. Copy clears the composer first, then fills prompt and meta from that image. Clear resets without copying.`
+                }. Click an image for details. Install missing deps when shown; after install the same slot becomes Copy (clears composer, then fills prompt and meta).`
               : "Open a model, or use a suggested or installed row, to list community images for that version."}
           </p>
           {communityBusy && <p className="hint">Loading community images…</p>}
@@ -8848,7 +9193,7 @@ export default function App() {
               {settings?.civitaiConfigured && !hasWorker() && (
                 <p className="hint">Worker needed to Install — search / favorite / pin work now.</p>
               )}
-              <div className="row civitai-search-row" style={{ marginBottom: "1rem" }}>
+              <div className="row civitai-search-row" style={{ marginBottom: "0.65rem" }}>
                 <input
                   style={{ flex: 1, minWidth: "12rem" }}
                   value={civitaiQ}
@@ -8862,6 +9207,36 @@ export default function App() {
                   placeholder="Search Civitai…"
                   aria-label="Search Civitai"
                 />
+                <select
+                  aria-label="Sort"
+                  value={civitaiSearchSort}
+                  onChange={(e) => setCivitaiSearchSort(e.target.value)}
+                >
+                  {CIVITAI_SEARCH_SORTS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="Period"
+                  value={civitaiSearchPeriod}
+                  onChange={(e) => setCivitaiSearchPeriod(e.target.value)}
+                >
+                  {CIVITAI_SEARCH_PERIODS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  style={{ width: "6.5rem" }}
+                  value={civitaiSearchBase}
+                  onChange={(e) => setCivitaiSearchBase(e.target.value)}
+                  placeholder="Base model"
+                  title="Base model filter"
+                  aria-label="Base model"
+                />
                 <button
                   type="button"
                   className="primary icon-btn icon-btn-primary"
@@ -8873,6 +9248,30 @@ export default function App() {
                   <IconSearch />
                 </button>
               </div>
+              <div className="row civitai-type-chips" role="group" aria-label="Model types">
+                {CIVITAI_SEARCH_TYPE_CHIPS.map((chip) => {
+                  const on = civitaiSearchTypes.includes(chip.id);
+                  return (
+                    <button
+                      key={chip.id}
+                      type="button"
+                      className={`civitai-type-chip${on ? " is-on" : ""}`}
+                      aria-pressed={on}
+                      onClick={() =>
+                        setCivitaiSearchTypes((prev) => {
+                          if (on) {
+                            const next = prev.filter((t) => t !== chip.id);
+                            return next.length ? next : [chip.id];
+                          }
+                          return [...prev, chip.id];
+                        })
+                      }
+                    >
+                      {chip.label}
+                    </button>
+                  );
+                })}
+              </div>
               <div className="lora-row">
                 {civitaiItems.map((item) =>
                   renderLoraCard(item, {
@@ -8881,6 +9280,14 @@ export default function App() {
                   }),
                 )}
               </div>
+              <div ref={civitaiSearchSentinelRef} className="agent-gallery-sentinel" />
+              {civitaiSearchMore ? <p className="hint">Loading more results…</p> : null}
+              {civitaiQ.trim() && civitaiItems.length > 0 ? (
+                <p className="hint">
+                  Showing {civitaiItems.length} of max {civitaiSearchLimit}
+                  {civitaiSearchPagerRef.current.done ? "" : " · scroll for more"}
+                </p>
+              ) : null}
             </>
           )}
           {agentFocus === "favorites" && (
@@ -8898,6 +9305,40 @@ export default function App() {
                 </div>
               ) : (
                 <>
+                  <div className="row library-toolbar" style={{ marginBottom: "0.65rem" }}>
+                    <input
+                      style={{ flex: 1, minWidth: "10rem" }}
+                      type="search"
+                      value={favoritesQuery}
+                      onChange={(e) => setFavoritesQuery(e.target.value)}
+                      placeholder="Search favorites…"
+                      aria-label="Search favorites"
+                    />
+                    <select
+                      aria-label="Favorite type filter"
+                      value={favoritesTypeFilter}
+                      onChange={(e) => {
+                        setFavoritesTypeFilter(e.target.value);
+                        if (e.target.value !== "all") setFavoriteType(e.target.value);
+                      }}
+                    >
+                      <option value="all">All types</option>
+                      {FAVORITE_TYPE_TABS.map((entry) => (
+                        <option key={entry.id} value={entry.id}>
+                          {entry.label}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      aria-label="Favorite sort"
+                      value={favoritesSort}
+                      onChange={(e) => setFavoritesSort(e.target.value)}
+                    >
+                      <option value="recent">Recently added</option>
+                      <option value="name">Name A–Z</option>
+                      <option value="downloads">Downloads</option>
+                    </select>
+                  </div>
                   <div className="row favorite-type-nav" role="tablist" aria-label="Favorite types">
                     {favoriteTypeTabs.map((entry) => (
                       <button
@@ -8906,7 +9347,10 @@ export default function App() {
                         role="tab"
                         aria-selected={entry.id === activeFavoriteType}
                         className={entry.id === activeFavoriteType ? "primary" : "ghost"}
-                        onClick={() => setFavoriteType(entry.id)}
+                        onClick={() => {
+                          setFavoriteType(entry.id);
+                          setFavoritesTypeFilter(entry.id);
+                        }}
                       >
                         {entry.label}
                       </button>
@@ -8918,31 +9362,54 @@ export default function App() {
                   {activeFavoriteType === "Images" && communityNote ? (
                     <p className="hint">{communityNote}</p>
                   ) : null}
-                  {activeFavoriteItems.length === 0 ? (
-                    <div className="gallery-empty">
-                      <div className="gallery-empty-art">
-                        <img
-                          src="/empty-favorites.png"
-                          alt="No favorites yet."
-                          className="gallery-empty-img"
-                          draggable={false}
-                        />
+                  {(() => {
+                    const typeForList =
+                      favoritesTypeFilter !== "all" ? favoritesTypeFilter : activeFavoriteType;
+                    const showImages = typeForList === "Images";
+                    const source = showImages
+                      ? imageFavorites
+                      : favorites.filter(
+                          (item) =>
+                            item?.kind !== "community-image" && favoriteTypeId(item) === typeForList,
+                        );
+                    const filtered = filterSortLibraryItems(source, {
+                      query: favoritesQuery,
+                      type: "all",
+                      sort: favoritesSort,
+                      mode: "favorites",
+                    });
+                    if (filtered.length === 0) {
+                      return (
+                        <div className="gallery-empty">
+                          <div className="gallery-empty-art">
+                            <img
+                              src="/empty-favorites.png"
+                              alt="No favorites yet."
+                              className="gallery-empty-img"
+                              draggable={false}
+                            />
+                          </div>
+                        </div>
+                      );
+                    }
+                    if (showImages) {
+                      return (
+                        <ul className="agent-gallery-list">
+                          {filtered.map((item) => renderCommunityTile(item))}
+                        </ul>
+                      );
+                    }
+                    return (
+                      <div className="lora-row">
+                        {filtered.map((item) =>
+                          renderLoraCard(item, {
+                            pinLabel: "Pin to session",
+                            onAfterPin: () => setTab("gallery"),
+                          }),
+                        )}
                       </div>
-                    </div>
-                  ) : activeFavoriteType === "Images" ? (
-                    <ul className="agent-gallery-list">
-                      {activeFavoriteItems.map((item) => renderCommunityTile(item))}
-                    </ul>
-                  ) : (
-                    <div className="lora-row">
-                      {activeFavoriteItems.map((item) =>
-                        renderLoraCard(item, {
-                          pinLabel: "Pin to session",
-                          onAfterPin: () => setTab("gallery"),
-                        }),
-                      )}
-                    </div>
-                  )}
+                    );
+                  })()}
                 </>
               )}
             </>
@@ -9058,33 +9525,73 @@ export default function App() {
                   </div>
                 </div>
               ) : (
-                <div className="installed-sections">
-                  {groupInstalledAssets(installedAssets).map((section) => (
-                    <section key={section.id} className="installed-section" aria-label={section.title}>
-                      <h3 className="installed-section-title">
-                        {section.title}
-                        <span className="hint"> ({section.items.length})</span>
-                      </h3>
-                      <div className="lora-row">
-                        {section.items.map((asset) => {
-                          const card = {
-                            ...asset,
-                            modelType: asset.modelType || asset.kind || "Asset",
-                            modelId: asset.modelId ?? null,
-                            versionId: asset.versionId ?? null,
-                            name: asset.name || asset.id,
-                            thumbnailUrl: pickCivitaiThumb(asset, favorites),
-                          };
-                          return renderLoraCard(card, {
-                            onAfterPin: isPinnableAsset(card)
-                              ? () => setTab("gallery")
-                              : undefined,
-                          });
-                        })}
-                      </div>
-                    </section>
-                  ))}
-                </div>
+                <>
+                  <div className="row library-toolbar" style={{ marginBottom: "0.65rem" }}>
+                    <input
+                      style={{ flex: 1, minWidth: "10rem" }}
+                      type="search"
+                      value={installedQuery}
+                      onChange={(e) => setInstalledQuery(e.target.value)}
+                      placeholder="Search installed…"
+                      aria-label="Search installed"
+                    />
+                    <select
+                      aria-label="Installed kind filter"
+                      value={installedTypeFilter}
+                      onChange={(e) => setInstalledTypeFilter(e.target.value)}
+                    >
+                      <option value="all">All kinds</option>
+                      {INSTALLED_SECTION_ORDER.map((sec) => (
+                        <option key={sec.id} value={sec.id}>
+                          {sec.title}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      aria-label="Installed sort"
+                      value={installedSort}
+                      onChange={(e) => setInstalledSort(e.target.value)}
+                    >
+                      <option value="recent">Recently installed</option>
+                      <option value="name">Name A–Z</option>
+                      <option value="downloads">Downloads</option>
+                    </select>
+                  </div>
+                  <div className="installed-sections">
+                    {groupInstalledAssets(
+                      filterSortLibraryItems(installedAssets, {
+                        query: installedQuery,
+                        type: installedTypeFilter,
+                        sort: installedSort,
+                        mode: "installed",
+                      }),
+                    ).map((section) => (
+                      <section key={section.id} className="installed-section" aria-label={section.title}>
+                        <h3 className="installed-section-title">
+                          {section.title}
+                          <span className="hint"> ({section.items.length})</span>
+                        </h3>
+                        <div className="lora-row">
+                          {section.items.map((asset) => {
+                            const card = {
+                              ...asset,
+                              modelType: asset.modelType || asset.kind || "Asset",
+                              modelId: asset.modelId ?? null,
+                              versionId: asset.versionId ?? null,
+                              name: asset.name || asset.id,
+                              thumbnailUrl: pickCivitaiThumb(asset, favorites),
+                            };
+                            return renderLoraCard(card, {
+                              onAfterPin: isPinnableAsset(card)
+                                ? () => setTab("gallery")
+                                : undefined,
+                            });
+                          })}
+                        </div>
+                      </section>
+                    ))}
+                  </div>
+                </>
               )}
             </>
           )}
@@ -9093,29 +9600,37 @@ export default function App() {
 
       {tab === "gallery" && galleryWallItems.length > 0 && (
         <section className="panel salon">
-          <ul className="agent-gallery-list salon-wall-gallery">
-            {galleryWallItems.map((g) => (
-              <li
-                key={g.id}
-                className={`agent-gallery-tile salon-gallery-tile${
-                  previewResult?.artifactId === g.id ? " selected" : ""
-                }`}
-              >
-                <button
-                  type="button"
-                  className="agent-gallery-shot"
-                  onClick={() => {
-                    selectGalleryPreview(g);
-                    setGalleryDetail(galleryToResult(g));
-                  }}
+          <ul className="salon-wall-gallery" aria-label="Gallery wall">
+            {galleryWallItems.map((g) => {
+              const selected = previewResult?.artifactId === g.id;
+              const asResult = galleryToResult(g) || g;
+              return (
+                <li
+                  key={g.id}
+                  className={`salon-wall-item${selected ? " selected" : ""}`}
                 >
-                  <MediaFigure item={g} src={gallerySrc(g)} alt="" />
-                </button>
-                <div className="agent-gallery-tile-actions">
-                  {renderFreyaGalleryActions(galleryToResult(g) || g)}
-                </div>
-              </li>
-            ))}
+                  <button
+                    type="button"
+                    className="salon-wall-shot"
+                    aria-pressed={selected}
+                    title="Select for preview"
+                    onClick={() => selectGalleryPreview(g)}
+                    onDoubleClick={() => {
+                      selectGalleryPreview(g);
+                      setGalleryDetail(asResult);
+                    }}
+                  >
+                    <MediaFigure item={g} src={gallerySrc(g)} alt="" />
+                  </button>
+                  <div className="salon-wall-meta" aria-hidden="true">
+                    {selected ? "Selected" : ""}
+                  </div>
+                  <div className="agent-gallery-tile-actions salon-wall-actions">
+                    {renderFreyaGalleryActions(asResult, { showOpen: true })}
+                  </div>
+                </li>
+              );
+            })}
           </ul>
         </section>
       )}
@@ -9795,6 +10310,27 @@ export default function App() {
               <HelpQ topic="help-nsfw" label="NSFW" onOpen={openHelp} />
             </span>
           </label>
+          <label>
+            <span className="label-with-help">
+              Civitai search result cap
+              <HelpQ topic="help-civitai" label="Civitai search" onOpen={openHelp} />
+            </span>
+            <input
+              type="number"
+              min={CIVITAI_SEARCH_LIMIT_MIN}
+              max={CIVITAI_SEARCH_LIMIT_MAX}
+              value={civitaiSearchLimit}
+              onChange={(e) => {
+                const next = persistCivitaiSearchLimit(e.target.value);
+                setCivitaiSearchLimit(next);
+              }}
+              aria-label="Civitai search result cap"
+            />
+          </label>
+          <p className="hint" style={{ marginTop: "-0.35rem" }}>
+            Agent → Search stops loading after this many results (1–100, default 100). Stored as{" "}
+            <code>{CIVITAI_SEARCH_LIMIT_KEY}</code>.
+          </p>
 
           <div className="settings-block" aria-label="OpenRouter privacy">
             <div className="settings-block-head">
@@ -9922,6 +10458,42 @@ export default function App() {
           ) : savedMsg && tab === "settings" ? (
             <p className="hint">{savedMsg}</p>
           ) : null}
+        </section>
+      )}
+
+      {tab === "admin" && signedIn && (
+        <section className="panel settings" aria-label="Admin">
+          <div className="settings-block" aria-label="Studio access">
+            <div className="settings-block-head">
+              <strong>Studio access</strong>
+            </div>
+            <p className="hint">
+              {mock
+                ? "Mock mode — auth is bypassed in this browser."
+                : authStatus?.authRequired
+                  ? `Signed in as ${loginUser || authStatus?.adminUsername || "admin"}.`
+                  : "Auth is optional on this instance (no studio password required)."}
+            </p>
+            {!mock && signedIn ? (
+              <div className="row">
+                <button type="button" className="ghost" onClick={signOut}>
+                  Sign out
+                </button>
+              </div>
+            ) : null}
+          </div>
+          <div className="settings-block" aria-label="Machine token">
+            <div className="settings-block-head">
+              <strong>Machine token</strong>
+            </div>
+            <p className="hint">
+              Tokens for MCP / workers live on the Worker tab (Generate machine token). API keys and
+              NSFW stay under Settings.
+            </p>
+            <button type="button" className="ghost" onClick={() => setTab("worker")}>
+              Open Worker
+            </button>
+          </div>
         </section>
       )}
 
