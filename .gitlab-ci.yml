@@ -93,11 +93,12 @@ publish-rust:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
   script:
     - |
-      set -euo pipefail
+      # POSIX sh only — moby/buildkit:rootless uses busybox ash (no bash arrays).
+      set -eu
       SHA_TAG="${CI_COMMIT_SHORT_SHA:-$CI_PIPELINE_ID}"
       CACHE_REF="$CACHE_IMAGE_RUST"
       USE_DAEMON=0
-      BUILDCTL=(buildctl-daemonless.sh)
+      BUILDCTL_BIN=buildctl-daemonless.sh
 
       # Prefer one long-lived daemon so targets share the builder layer in-memory.
       # Fall back to daemonless + registry cache if rootlesskit cannot start.
@@ -111,14 +112,16 @@ publish-rust:
         BK_PID=$!
         cleanup() { kill "$BK_PID" 2>/dev/null || true; }
         trap cleanup EXIT
-        for _ in $(seq 1 45); do
+        i=0
+        while [ "$i" -lt 45 ]; do
           if BUILDKIT_HOST="unix://${SOCK}" buildctl debug workers >/dev/null 2>&1; then
             USE_DAEMON=1
             export BUILDKIT_HOST="unix://${SOCK}"
-            BUILDCTL=(buildctl)
+            BUILDCTL_BIN=buildctl
             echo "Using long-lived buildkitd at $BUILDKIT_HOST"
             break
           fi
+          i=$((i + 1))
           sleep 1
         done
         if [ "$USE_DAEMON" != "1" ]; then
@@ -144,7 +147,7 @@ publish-rust:
           CACHE_FLAGS="$CACHE_FLAGS --export-cache type=registry,ref=$CACHE_REF,mode=max"
         fi
         # shellcheck disable=SC2086
-        "${BUILDCTL[@]}" build \
+        "$BUILDCTL_BIN" build \
           --frontend dockerfile.v0 \
           --local context=. \
           --local dockerfile=. \

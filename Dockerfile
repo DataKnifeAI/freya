@@ -15,9 +15,12 @@ COPY packs ./packs
 RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS builder
+# Pin toolchain before cook so deps and final build use the same rustc
+# (avoid cooking on image default then rebuilding after rust-toolchain.toml).
+COPY rust-toolchain.toml ./
 COPY --from=planner /src/recipe.json recipe.json
 RUN cargo chef cook --release --recipe-path recipe.json
-COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY packs ./packs
 RUN cargo build --release \
