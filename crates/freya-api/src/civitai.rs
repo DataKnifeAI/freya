@@ -7,6 +7,8 @@ use std::collections::HashSet;
 use tracing::debug;
 
 /// Installable weight types Freya surfaces by default (not every Civitai ModelType).
+/// Matches Civitai's `types=` Zod enum — **LyCORIS is not a valid API type** (those models
+/// are filed as `LoCon`). Sending `types=LyCORIS` makes `GET /api/v1/models` return 400.
 pub const DEFAULT_SEARCH_TYPES: &[&str] = &[
     "LORA",
     "LoCon",
@@ -17,6 +19,7 @@ pub const DEFAULT_SEARCH_TYPES: &[&str] = &[
 ];
 
 /// One Civitai model type per agent search. `Model` is a file role / Styles bucket, not a type.
+/// `LyCORIS` is accepted as an alias and mapped to `LoCon` for the API.
 pub const AGENT_SEARCH_TYPES: &[&str] = &[
     "LORA",
     "LoCon",
@@ -29,6 +32,26 @@ pub const AGENT_SEARCH_TYPES: &[&str] = &[
 
 pub const AGENT_SEARCH_TYPES_LABEL: &str =
     "LORA, LoCon, DoRA, LyCORIS, Checkpoint, TextualInversion, VAE";
+
+/// Map a Freya/UI type onto a value Civitai's models search accepts.
+/// Unknown / empty → `None` (skipped). `LyCORIS` → `LoCon`.
+pub fn to_civitai_api_type(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(canon) = canonical_search_type(trimmed) {
+        return Some(match canon {
+            "LyCORIS" => "LoCon",
+            other => other,
+        });
+    }
+    // Case-insensitive match against Freya's default API set.
+    DEFAULT_SEARCH_TYPES
+        .iter()
+        .copied()
+        .find(|allowed| trimmed.eq_ignore_ascii_case(allowed))
+}
 
 /// Map a tool/UI type word onto one Civitai `types=` value.
 /// Embedding is TextualInversion. Model is rejected (not a model type).
@@ -2225,11 +2248,14 @@ fn models_search_url(params: &ModelsSearchParams<'_>) -> String {
         url.push_str("&query=");
         url.push_str(&urlencoding_lite(q));
     }
+    // Dedupe after LyCORIS→LoCon mapping so we never send invalid `types=LyCORIS`.
+    let mut seen = HashSet::new();
     for t in params.types {
-        let trimmed = t.trim();
-        if !trimmed.is_empty() {
-            url.push_str("&types=");
-            url.push_str(&urlencoding_lite(trimmed));
+        if let Some(api_t) = to_civitai_api_type(t) {
+            if seen.insert(api_t) {
+                url.push_str("&types=");
+                url.push_str(&urlencoding_lite(api_t));
+            }
         }
     }
     if let Some(sort) = params.sort.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2440,6 +2466,33 @@ mod tests {
         assert!(filtered.contains("cursor=abc%7C123"));
         assert!(filtered.contains("types=LORA"));
         assert!(filtered.contains("types=LoCon"));
+        // LyCORIS is not a Civitai API enum value — map to LoCon and dedupe.
+        let lyco = models_search_url(&ModelsSearchParams {
+            query: "Umamusum",
+            limit: 1,
+            types: &[
+                "LORA",
+                "LoCon",
+                "DoRA",
+                "LyCORIS",
+                "Checkpoint",
+                "TextualInversion",
+                "VAE",
+            ],
+            nsfw: false,
+            sort: Some("Most Downloaded"),
+            period: Some("AllTime"),
+            base_models: None,
+            cursor: None,
+        });
+        assert!(
+            !lyco.contains("types=LyCORIS"),
+            "Civitai rejects types=LyCORIS (Zod); got {lyco}"
+        );
+        assert!(lyco.contains("types=LoCon"));
+        assert_eq!(lyco.matches("types=LoCon").count(), 1);
+        assert_eq!(to_civitai_api_type("LyCORIS"), Some("LoCon"));
+        assert_eq!(to_civitai_api_type("LoCon"), Some("LoCon"));
     }
 
     #[test]

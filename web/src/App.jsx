@@ -217,12 +217,12 @@ const CIVITAI_SUBVIEW_STORAGE_KEY = "freya.civitaiSubview";
 const CIVITAI_SUBVIEWS = ["search", "favorites", "installed", "downloads"];
 /** Debounce for Civitai search-as-you-type (ms). */
 const CIVITAI_SEARCH_DEBOUNCE_MS = 350;
-const CIVITAI_SEARCH_TYPES = "LORA,LoCon,DoRA,LyCORIS,Checkpoint,TextualInversion,VAE";
+/** Must match Civitai `types=` enum (no LyCORIS — those models are typed LoCon). */
+const CIVITAI_SEARCH_TYPES = "LORA,LoCon,DoRA,Checkpoint,TextualInversion,VAE";
 const CIVITAI_SEARCH_TYPE_CHIPS = [
   { id: "LORA", label: "LORA" },
-  { id: "LoCon", label: "LoCon" },
+  { id: "LoCon", label: "LoCon/LyCORIS" },
   { id: "DoRA", label: "DoRA" },
-  { id: "LyCORIS", label: "LyCORIS" },
   { id: "Checkpoint", label: "Checkpoint" },
   { id: "TextualInversion", label: "TI" },
   { id: "VAE", label: "VAE" },
@@ -6673,9 +6673,15 @@ export default function App() {
     const immediate = Boolean(opts.immediate);
     const append = Boolean(opts.append);
     const cursor = opts.cursor || null;
+    // LyCORIS is not a Civitai API type (models are LoCon); map legacy chip selections.
     const types =
-      (Array.isArray(opts.types) ? opts.types : civitaiSearchTypes).filter(Boolean).join(",") ||
-      CIVITAI_SEARCH_TYPES;
+      [
+        ...new Set(
+          (Array.isArray(opts.types) ? opts.types : civitaiSearchTypes)
+            .filter(Boolean)
+            .map((t) => (String(t).toLowerCase() === "lycoris" ? "LoCon" : t)),
+        ),
+      ].join(",") || CIVITAI_SEARCH_TYPES;
     const sort = opts.sort ?? civitaiSearchSort;
     const period = opts.period ?? civitaiSearchPeriod;
     const baseModels = String(opts.baseModels ?? civitaiSearchBase).trim();
@@ -11243,8 +11249,9 @@ export default function App() {
 
           <HelpSection id="help-civitai" title="Civitai" active={helpFocus === "help-civitai"}>
             <p>
-              <strong>Search</strong> finds LoRAs, checkpoints, and the other types (LoCon, DoRA,
-              LyCORIS, embeddings, VAE) — one type per search, needs a Civitai API key.{" "}
+              <strong>Search</strong> finds LoRAs, checkpoints, and the other types (LoCon/LyCORIS,
+              DoRA, embeddings, VAE) — needs a Civitai API key. Civitai has no separate LyCORIS type
+              (those models are <code>LoCon</code>).{" "}
               <strong>★ Favorite</strong> is a persistent library in this browser, with a tab per
               type: LORA, LoCon, DoRA, LyCORIS, Checkpoint, TextualInversion, VAE, and Images for
               community gallery favorites.{" "}

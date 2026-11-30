@@ -7841,7 +7841,8 @@ pub enum ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
-        ApiError::Msg(e.to_string())
+        // Include the cause chain (e.g. "civitai search: civitai 400: …") for operators.
+        ApiError::Msg(format!("{e:#}"))
     }
 }
 
