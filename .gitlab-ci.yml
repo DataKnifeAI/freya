@@ -1,0 +1,205 @@
+# Freya GitLab CI — Harbor publish + semver release + faceless deploy
+#
+# Source of truth: GitHub DataKnifeAI/freya → mirror → gitlab.com/dk-raas/dkai/tools/freya
+#
+# Group CI/CD variables (https://gitlab.com/groups/dk-raas/dkai/-/settings/ci_cd):
+#   HARBOR_REGISTRY, HARBOR_PROJECT, HARBOR_USERNAME, HARBOR_PASSWORD, DOCKER_AUTH_CONFIG
+#   PRD_APPS_KUBECONFIG — base64 kubeconfig (sibling convention: high-command / fleetshade)
+#   FACELESS_CONFIG    — non-secret YAML: cluster/context/namespace/kubeconfig_var
+#
+# Versioning: semver tags v0.1.<pipeline_iid> (schematic-style; not scroll-*).
+# Release on main stamps the tag; the tag pipeline rebuilds/pushes :$tag and deploys.
+
+stages:
+  - docker
+  - release
+  - deploy
+
+variables:
+  HARBOR_PROJECT: library
+  IMAGE_OPERATOR: freya-operator
+  IMAGE_API: freya-api
+  IMAGE_WEB: freya-web
+  IMAGE_WORKER: freya-diffusion-worker
+  IMAGE_MCP: freya-mcp
+  FREYA_SEMVER_MAJOR_MINOR: "0.1"
+
+workflow:
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+.harbor-buildkit:
+  stage: docker
+  image:
+    name: moby/buildkit:rootless
+    entrypoint: [""]
+  tags:
+    - kubernetes
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+  before_script:
+    - |
+      set -euo pipefail
+      if [ -z "${HARBOR_REGISTRY:-}" ] || [ -z "${HARBOR_PROJECT:-}" ]; then
+        echo "HARBOR_REGISTRY and HARBOR_PROJECT CI variables are required"
+        exit 1
+      fi
+      HARBOR_AUTH_USER="${HARBOR_USERNAME:-${HARBOR_USER:-}}"
+      if [ -n "$HARBOR_AUTH_USER" ] && [ -n "${HARBOR_PASSWORD:-}" ]; then
+        AUTH=$(printf '%s' "$HARBOR_AUTH_USER:$HARBOR_PASSWORD" | base64 | tr -d '\n')
+        mkdir -p ~/.docker
+        printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$HARBOR_REGISTRY" "$AUTH" > ~/.docker/config.json
+      fi
+
+.publish-script: &publish-script
+  - |
+    set -euo pipefail
+    DEST="$HARBOR_REGISTRY/$HARBOR_PROJECT/$IMAGE_NAME"
+    SHA_TAG="${CI_COMMIT_SHORT_SHA:-$CI_PIPELINE_ID}"
+    OUTPUT_FLAGS="--output type=image,name=$DEST:latest,push=true"
+    OUTPUT_FLAGS="$OUTPUT_FLAGS --output type=image,name=$DEST:$SHA_TAG,push=true"
+    if [ -n "${CI_COMMIT_TAG:-}" ]; then
+      OUTPUT_FLAGS="$OUTPUT_FLAGS --output type=image,name=$DEST:$CI_COMMIT_TAG,push=true"
+    fi
+    echo "Building $IMAGE_NAME → $DEST (sha=$SHA_TAG tag=${CI_COMMIT_TAG:-none})"
+    # TARGET_OPT is empty for Dockerfile.web; otherwise e.g. --opt target=operator
+    # shellcheck disable=SC2086
+    buildctl-daemonless.sh build \
+      --frontend dockerfile.v0 \
+      --local context=. \
+      --local dockerfile=. \
+      --opt filename="$DOCKERFILE" \
+      $TARGET_OPT \
+      $OUTPUT_FLAGS
+
+publish-operator:
+  extends: .harbor-buildkit
+  variables:
+    IMAGE_NAME: freya-operator
+    DOCKERFILE: Dockerfile
+    TARGET_OPT: "--opt target=operator"
+  script: *publish-script
+
+publish-api:
+  extends: .harbor-buildkit
+  variables:
+    IMAGE_NAME: freya-api
+    DOCKERFILE: Dockerfile
+    TARGET_OPT: "--opt target=api"
+  script: *publish-script
+
+publish-worker:
+  extends: .harbor-buildkit
+  variables:
+    IMAGE_NAME: freya-diffusion-worker
+    DOCKERFILE: Dockerfile
+    TARGET_OPT: "--opt target=worker"
+  script: *publish-script
+
+publish-mcp:
+  extends: .harbor-buildkit
+  variables:
+    IMAGE_NAME: freya-mcp
+    DOCKERFILE: Dockerfile
+    TARGET_OPT: "--opt target=mcp"
+  script: *publish-script
+
+publish-web:
+  extends: .harbor-buildkit
+  variables:
+    IMAGE_NAME: freya-web
+    DOCKERFILE: Dockerfile.web
+    TARGET_OPT: ""
+  script: *publish-script
+
+release:
+  stage: release
+  image: registry.gitlab.com/gitlab-org/cli:latest
+  tags:
+    - kubernetes
+  needs:
+    - publish-operator
+    - publish-api
+    - publish-worker
+    - publish-mcp
+    - publish-web
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - echo "Creating release v${FREYA_SEMVER_MAJOR_MINOR}.${CI_PIPELINE_IID} for ${CI_COMMIT_SHORT_SHA}"
+  release:
+    tag_name: 'v$FREYA_SEMVER_MAJOR_MINOR.$CI_PIPELINE_IID'
+    description: 'Freya v$FREYA_SEMVER_MAJOR_MINOR.$CI_PIPELINE_IID'
+    ref: '$CI_COMMIT_SHA'
+
+deploy:
+  stage: deploy
+  image: bitnami/kubectl:latest
+  tags:
+    - kubernetes
+  needs:
+    - publish-operator
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/'
+  variables:
+    KUBECONFIG: /tmp/kubeconfig
+  before_script:
+    - |
+      set -euo pipefail
+      CLUSTER="prd-apps"
+      CONTEXT="prd-apps"
+      NAMESPACE="freya-system"
+      KUBECONFIG_VAR="PRD_APPS_KUBECONFIG"
+      if [ -n "${FACELESS_CONFIG:-}" ]; then
+        echo "Loading FACELESS_CONFIG"
+        if [ -f "$FACELESS_CONFIG" ]; then
+          CFG_FILE="$FACELESS_CONFIG"
+        else
+          CFG_FILE=/tmp/faceless-config.yaml
+          printf '%s\n' "$FACELESS_CONFIG" > "$CFG_FILE"
+        fi
+        val() { sed -n "s/^[[:space:]]*$1:[[:space:]]*//p" "$CFG_FILE" | head -1 | tr -d '"' | tr -d "'"; }
+        _c="$(val cluster || true)"; [ -n "${_c}" ] && CLUSTER="$_c"
+        _x="$(val context || true)"; [ -n "${_x}" ] && CONTEXT="$_x"
+        _n="$(val namespace || true)"; [ -n "${_n}" ] && NAMESPACE="$_n"
+        _k="$(val kubeconfig_var || true)"; [ -n "${_k}" ] && KUBECONFIG_VAR="$_k"
+      fi
+      eval "KC_RAW=\${$KUBECONFIG_VAR:-}"
+      if [ -z "${KC_RAW}" ]; then
+        echo "Missing kubeconfig group variable: $KUBECONFIG_VAR"
+        exit 1
+      fi
+      if printf '%s' "$KC_RAW" | base64 -d > "$KUBECONFIG" 2>/dev/null; then
+        :
+      else
+        printf '%s\n' "$KC_RAW" > "$KUBECONFIG"
+      fi
+      chmod 600 "$KUBECONFIG"
+      export KUBECONFIG
+      kubectl config use-context "$CONTEXT" 2>/dev/null || kubectl config get-contexts
+      echo "Deploy target cluster=$CLUSTER context=$CONTEXT namespace=$NAMESPACE"
+      printf '%s' "$NAMESPACE" > /tmp/freya-namespace
+  script:
+    - |
+      set -euo pipefail
+      NAMESPACE="$(cat /tmp/freya-namespace)"
+      VERSION="$CI_COMMIT_TAG"
+      OPERATOR_IMAGE="$HARBOR_REGISTRY/$HARBOR_PROJECT/$IMAGE_OPERATOR:$VERSION"
+      echo "Deploying Freya operator $OPERATOR_IMAGE → $NAMESPACE (version $VERSION)"
+
+      kubectl apply -f config/crd/freya.dataknife.ai_crds.yaml
+      kubectl apply -k config/default
+
+      kubectl -n "$NAMESPACE" set image deployment/freya-operator \
+        manager="$OPERATOR_IMAGE"
+      kubectl -n "$NAMESPACE" annotate deployment/freya-operator \
+        freya.dataknife.ai/version="$VERSION" \
+        freya.dataknife.ai/deployed-sha="$CI_COMMIT_SHA" \
+        --overwrite
+
+      kubectl -n "$NAMESPACE" rollout status deployment/freya-operator --timeout=300s
+      echo "Faceless deploy complete: freya-operator@$VERSION"
