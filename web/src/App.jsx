@@ -1982,6 +1982,21 @@ const IconMoon = () => (
     <path d="M20 13.5A8.5 8.5 0 1 1 10.5 4a6.8 6.8 0 0 0 9.5 9.5z" />
   </Svg>
 );
+/** Placeholder avatar until /v1/auth/me (or OIDC) exposes the signed-in identity. */
+const IconUser = () => (
+  <Svg>
+    <circle cx="12" cy="8" r="3.5" />
+    <path d="M5 19.5c1.8-3.2 4.2-4.8 7-4.8s5.2 1.6 7 4.8" />
+  </Svg>
+);
+const IconLogout = () => (
+  <Svg>
+    <path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4" />
+    <path d="M15 16l4-4-4-4M10 12h9" />
+  </Svg>
+);
+/** Authentik ForwardAuth outpost path (Traefik middleware). */
+const AUTHENTIK_SIGN_OUT = "/outpost.goauthentik.io/sign_out";
 const IconSearch = () => (
   <Svg>
     <circle cx="11" cy="11" r="6.5" />
@@ -4216,6 +4231,14 @@ export default function App() {
     setShowLogin(true);
     setAuthCta(AUTH_SIGN_IN_HINT);
     setSavedMsg("Signed out.");
+  };
+
+  /** Clear studio bearer, then end Authentik ForwardAuth session when not in mock. */
+  const ssoSignOut = () => {
+    signOut();
+    if (mock) return;
+    const rd = encodeURIComponent(`${window.location.origin}/`);
+    window.location.assign(`${AUTHENTIK_SIGN_OUT}?rd=${rd}`);
   };
 
   const isFavorite = (item) => favorites.some((f) => favoriteAssetsMatch(f, item));
@@ -8048,6 +8071,23 @@ export default function App() {
             </span>
           )}
           <span className="topbar-mode">{AUTOMATION_LABELS[automationMode]}</span>
+          {/* Stub until GET /v1/auth/me (or OIDC) returns the real Authentik identity. */}
+          <div className="topbar-user" title="SSO identity stub — replace when /v1/auth/me lands">
+            <span className="topbar-user-avatar" aria-hidden="true">
+              <IconUser />
+            </span>
+            <span className="topbar-user-name">User</span>
+            <button
+              type="button"
+              className="topbar-logout"
+              onClick={ssoSignOut}
+              title="Sign out"
+              aria-label="Sign out"
+            >
+              <IconLogout />
+              <span>Logout</span>
+            </button>
+          </div>
         </div>
       </header>
 
