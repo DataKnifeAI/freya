@@ -251,8 +251,10 @@ pub fn resolve_video_model_choice_zdr(
     configured_default: &str,
     zdr: bool,
 ) -> String {
-    let mut privacy = PrivacyPrefs::default();
-    privacy.zero_data_retention = zdr;
+    let privacy = PrivacyPrefs {
+        zero_data_retention: zdr,
+        ..Default::default()
+    };
     resolve_video_model_choice_prefs(
         pinned,
         route,
@@ -438,8 +440,10 @@ pub fn resolve_image_model_choice_zdr(
     configured_default: &str,
     zdr: bool,
 ) -> String {
-    let mut privacy = PrivacyPrefs::default();
-    privacy.zero_data_retention = zdr;
+    let privacy = PrivacyPrefs {
+        zero_data_retention: zdr,
+        ..Default::default()
+    };
     resolve_image_model_choice_prefs(
         pinned,
         route,
@@ -1139,8 +1143,7 @@ fn contextual_term(hay: &str, term: &str, deny_prev: &[&str], deny_next: &[&str]
             if before_ok && after_ok {
                 let prev = previous_word(hay, i);
                 let next = next_word(hay, end);
-                let denied =
-                    deny_prev.iter().any(|w| prev == *w) || deny_next.iter().any(|w| next == *w);
+                let denied = deny_prev.contains(&prev) || deny_next.contains(&next);
                 if !denied {
                     return true;
                 }
@@ -1300,6 +1303,7 @@ pub async fn classify(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn classify_prefs(
     or: &OpenRouterClient,
     system: &str,

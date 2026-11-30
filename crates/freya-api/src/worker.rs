@@ -151,6 +151,12 @@ impl DiffusionWorkerClient {
                         .and_then(|x| x.as_str())
                         .map(str::to_string),
                     hash: local_asset_hash(a),
+                    installed_at: a.get("installedAt").and_then(|x| x.as_u64()).or_else(|| {
+                        a.get("installedAt")
+                            .and_then(|x| x.as_i64())
+                            .filter(|n| *n >= 0)
+                            .map(|n| n as u64)
+                    }),
                 });
             }
         }
@@ -672,6 +678,9 @@ pub struct LocalAsset {
     /// File hash when the worker sidecar has one (SHA256 or AutoV2).
     #[serde(default)]
     pub hash: Option<String>,
+    /// Unix seconds from worker disk mtime (recently-installed sort).
+    #[serde(default)]
+    pub installed_at: Option<u64>,
 }
 
 fn local_asset_hash(asset: &Value) -> Option<String> {
@@ -753,7 +762,9 @@ fn host_is_local_or_private(host: &str) -> bool {
 
 #[cfg(test)]
 mod tls_tests {
-    use super::{image_generation_body, inventory_stats, tls_skip_allowed, worker_job_url, GenCall};
+    use super::{
+        image_generation_body, inventory_stats, tls_skip_allowed, worker_job_url, GenCall,
+    };
     use serde::Deserialize;
 
     /// Same aliases as `freya-worker` `GenReq`. A field plus its alias is a duplicate.

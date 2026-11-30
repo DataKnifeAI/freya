@@ -25,6 +25,7 @@ const CARD_KEYS: &[&str] = &[
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[derive(Default)]
 pub struct StudioPrefs {
     /// `cloud` | `local`. Empty = UI has not synced a choice.
     #[serde(default)]
@@ -42,19 +43,6 @@ pub struct StudioPrefs {
     /// Sampler, CFG, steps, clip skip, seed, and the rest of the next local generate.
     #[serde(default)]
     pub generation: crate::genmeta::GenerationSettings,
-}
-
-impl Default for StudioPrefs {
-    fn default() -> Self {
-        Self {
-            generate_backend: String::new(),
-            video_model: String::new(),
-            automation_mode: String::new(),
-            favorites: Vec::new(),
-            pinned_loras: Vec::new(),
-            generation: crate::genmeta::GenerationSettings::default(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -159,11 +147,7 @@ pub fn pin_add(prefs: &mut StudioPrefs, card: &Value) -> Result<Value, String> {
 pub fn pin_upsert(prefs: &mut StudioPrefs, card: &Value) -> Result<Value, String> {
     let clean = sanitize_card(card, true)?;
     let key = card_key(&clean);
-    if let Some(existing) = prefs
-        .pinned_loras
-        .iter_mut()
-        .find(|c| card_key(c) == key)
-    {
+    if let Some(existing) = prefs.pinned_loras.iter_mut().find(|c| card_key(c) == key) {
         if let (Some(obj), Some(scale)) = (existing.as_object_mut(), clean.get("scale")) {
             obj.insert("scale".into(), scale.clone());
         }

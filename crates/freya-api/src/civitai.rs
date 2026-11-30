@@ -237,7 +237,7 @@ impl CivitaiClient {
                 "Civitai API key not set — add it in Freya Settings or CIVITAI_API_KEY"
             ));
         }
-        let limit = params.limit.clamp(1, COMMUNITY_IMAGE_LIMIT_MAX);
+        let _limit = params.limit.clamp(1, COMMUNITY_IMAGE_LIMIT_MAX);
         let url = models_search_url(params);
         let v = self.get_json(&url).await.context("civitai search")?;
         let mut out = Vec::new();
@@ -362,8 +362,7 @@ impl CivitaiClient {
                 .find(|f| f.id == Some(fid))
                 .or_else(|| pick_primary_file(&version.files))
         } else if let Some(hash) = file_hash.and_then(hash_token) {
-            pick_file_by_hash(&version.files, &hash)
-                .or_else(|| pick_primary_file(&version.files))
+            pick_file_by_hash(&version.files, &hash).or_else(|| pick_primary_file(&version.files))
         } else {
             pick_primary_file(&version.files)
         }
@@ -1072,12 +1071,13 @@ fn pick_primary_file(files: &[CivitaiModelFile]) -> Option<&CivitaiModelFile> {
     files.iter().find(|f| f.primary).or_else(|| files.first())
 }
 
-fn pick_file_by_hash<'a>(files: &'a [CivitaiModelFile], hash: &str) -> Option<&'a CivitaiModelFile> {
-    files.iter().find(|f| {
-        f.hashes
-            .values()
-            .any(|h| hashes_match(h, hash))
-    })
+fn pick_file_by_hash<'a>(
+    files: &'a [CivitaiModelFile],
+    hash: &str,
+) -> Option<&'a CivitaiModelFile> {
+    files
+        .iter()
+        .find(|f| f.hashes.values().any(|h| hashes_match(h, hash)))
 }
 
 fn parse_model_card(item: &Value, detailed: bool) -> CivitaiModelCard {
@@ -1466,9 +1466,7 @@ pub fn civitai_media_url_ok(url: &str) -> bool {
     if parsed.scheme() != "https" {
         return false;
     }
-    parsed
-        .host_str()
-        .is_some_and(civitai_media_host_ok)
+    parsed.host_str().is_some_and(civitai_media_host_ok)
 }
 
 pub fn dedupe_community_images(items: Vec<CommunityImage>) -> Vec<CommunityImage> {
@@ -1480,16 +1478,9 @@ pub fn dedupe_community_images(items: Vec<CommunityImage>) -> Vec<CommunityImage
         if seen_ids.contains(&id_key) {
             continue;
         }
-        let url_key = canonical_community_media_key(
-            image
-                .url
-                .as_deref()
-                .or(image.thumbnail_url.as_deref()),
-        );
-        if url_key
-            .as_ref()
-            .is_some_and(|k| seen_urls.contains(k))
-        {
+        let url_key =
+            canonical_community_media_key(image.url.as_deref().or(image.thumbnail_url.as_deref()));
+        if url_key.as_ref().is_some_and(|k| seen_urls.contains(k)) {
             continue;
         }
         seen_ids.insert(id_key);
@@ -1744,12 +1735,11 @@ fn upsert_image_resource(out: &mut Vec<CommunityImageResource>, resource: Commun
 }
 
 fn same_image_resource(a: &CommunityImageResource, b: &CommunityImageResource) -> bool {
-    match (
+    if let (Some(x), Some(y)) = (
         a.model_version_id.filter(|n| *n > 0),
         b.model_version_id.filter(|n| *n > 0),
     ) {
-        (Some(x), Some(y)) => return x == y,
-        _ => {}
+        return x == y;
     }
     if let (Some(x), Some(y)) = (a.hash.as_deref(), b.hash.as_deref()) {
         return hashes_match(x, y);
@@ -2034,12 +2024,11 @@ fn checkpoint_of(image: &CommunityImage) -> Option<&CommunityImageResource> {
 }
 
 pub fn resource_matches(resource: &CommunityImageResource, asset: &InstalledAssetMatch) -> bool {
-    match (
+    if let (Some(a), Some(b)) = (
         resource.model_version_id.filter(|n| *n > 0),
         asset.version_id.filter(|n| *n > 0),
     ) {
-        (Some(a), Some(b)) => return a == b,
-        _ => {}
+        return a == b;
     }
     match (
         resource.model_id.filter(|n| *n > 0),
@@ -2297,12 +2286,8 @@ mod tests {
                 seed: None,
                 clip_skip: None,
                 size: None,
-                url: Some(
-                    "https://image.civitai.com/x/a/original=true/a.jpeg".into(),
-                ),
-                thumbnail_url: Some(
-                    "https://image.civitai.com/x/a/width=768/a.jpeg".into(),
-                ),
+                url: Some("https://image.civitai.com/x/a/original=true/a.jpeg".into()),
+                thumbnail_url: Some("https://image.civitai.com/x/a/width=768/a.jpeg".into()),
                 media_type: Some("image".into()),
                 nsfw: false,
                 nsfw_level: None,
@@ -2325,9 +2310,7 @@ mod tests {
                 seed: None,
                 clip_skip: None,
                 size: None,
-                url: Some(
-                    "https://image.civitai.com/x/a/width=512/a.jpeg".into(),
-                ),
+                url: Some("https://image.civitai.com/x/a/width=512/a.jpeg".into()),
                 thumbnail_url: None,
                 media_type: Some("image".into()),
                 nsfw: false,
@@ -2351,9 +2334,7 @@ mod tests {
                 seed: None,
                 clip_skip: None,
                 size: None,
-                url: Some(
-                    "https://image.civitai.com/x/b/original=true/b.jpeg".into(),
-                ),
+                url: Some("https://image.civitai.com/x/b/original=true/b.jpeg".into()),
                 thumbnail_url: None,
                 media_type: Some("image".into()),
                 nsfw: false,

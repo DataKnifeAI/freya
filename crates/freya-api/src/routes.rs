@@ -133,6 +133,7 @@ fn local_asset_json(a: crate::worker::LocalAsset) -> Value {
         "source": a.source,
         "thumbnailUrl": a.thumbnail_url,
         "hash": a.hash,
+        "installedAt": a.installed_at,
         "backend": "local",
         "installed": true,
     })
@@ -380,7 +381,7 @@ async fn typed_civitai_lookup(
     }
     let canon = crate::civitai::canonical_search_type(type_raw)?;
     let cap = limit.clamp(1, 20) as usize;
-    let fetch = (cap as u32).max(12).min(20);
+    let fetch = (cap as u32).clamp(12, 20);
     let allow_nsfw = state.config.read().await.alignment_prefs().allow_nsfw_local;
     let searched = {
         let civ = state.civitai.read().await;
@@ -824,7 +825,7 @@ fn infer_civitai_search_type(message: &str) -> &'static str {
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| !w.is_empty())
         .collect();
-    let has = |w: &str| words.iter().any(|x| *x == w);
+    let has = |w: &str| words.contains(&w);
     if has("embedding") || has("embeddings") || m.contains("textual inversion") {
         "TextualInversion"
     } else if has("lycoris") || has("lyco") {
@@ -1011,9 +1012,7 @@ fn infer_chat_plan(message: &str) -> (String, Vec<PlannedAction>) {
     }
 
     let reply = if actions.is_empty() {
-        format!(
-            "Happy to talk through it. Tell me when you want me to generate, search Civitai, tweak the worker base, or suggest ideas — I’ll wait until you ask."
-        )
+        "Happy to talk through it. Tell me when you want me to generate, search Civitai, tweak the worker base, or suggest ideas — I’ll wait until you ask.".to_string()
     } else if actions
         .iter()
         .any(|a| a.action_type == "generate_image" || a.action_type == "run_session")
@@ -1305,6 +1304,7 @@ fn format_route_visibility(f: &RouteFooter<'_>) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enrich_reply_with_route(
     reply: &str,
     route: &crate::router::RouteDecision,
@@ -1859,7 +1859,7 @@ async fn execute_chat_action(
                 .get("topic")
                 .and_then(|t| t.as_str())
                 .unwrap_or("a memorable scene");
-            let system = load_instruction_toned(&state, "suggest").await;
+            let system = load_instruction_toned(state, "suggest").await;
             let or = state.openrouter.read().await;
             match or.chat(&system, topic, None).await {
                 Ok(text) => {
@@ -2116,7 +2116,7 @@ async fn execute_chat_action(
             let batch: Vec<String> = if local_passthrough {
                 Vec::new()
             } else {
-                let system = load_instruction_toned(&state, "session").await;
+                let system = load_instruction_toned(state, "session").await;
                 let or = state.openrouter.read().await;
                 match or.chat(&system, goal, None).await {
                     Ok(text) => {
@@ -3160,7 +3160,8 @@ async fn execute_chat_action(
             let inventory = studio_inventory(state).await;
             let mut settings = state.config.read().await.studio.generation.clone();
             let mut studio = state.config.read().await.studio.clone();
-            let out = crate::reproduce::apply_gallery_meta(&meta, &inventory, &mut settings, &mut studio);
+            let out =
+                crate::reproduce::apply_gallery_meta(&meta, &inventory, &mut settings, &mut studio);
             {
                 let mut cfg = state.config.write().await;
                 cfg.studio.generation = settings.clone();
@@ -3168,11 +3169,7 @@ async fn execute_chat_action(
             }
             let _ = state.persist_secrets().await;
             if let Some(ck) = meta.checkpoint.as_ref().and_then(|c| c.path.as_deref()) {
-                if inventory
-                    .installed
-                    .iter()
-                    .any(|a| a.path == ck)
-                {
+                if inventory.installed.iter().any(|a| a.path == ck) {
                     if let Some(w) = state.worker.read().await.as_ref() {
                         let family = meta
                             .base_model
@@ -3183,7 +3180,11 @@ async fn execute_chat_action(
                 }
             }
             write_generation(state, &settings).await;
-            action_ok(ty, &action.args, serde_json::to_value(&out).unwrap_or(json!({})))
+            action_ok(
+                ty,
+                &action.args,
+                serde_json::to_value(&out).unwrap_or(json!({})),
+            )
         }
         "apply_community_generation" => {
             let image: CommunityImage = match serde_json::from_value(action.args.clone()) {
@@ -3195,15 +3196,20 @@ async fn execute_chat_action(
             let inventory = studio_inventory(state).await;
             let mut settings = state.config.read().await.studio.generation.clone();
             let mut studio = state.config.read().await.studio.clone();
-            let out =
-                crate::reproduce::apply_community_image(&image, &inventory, &mut settings, &mut studio);
+            let out = crate::reproduce::apply_community_image(
+                &image,
+                &inventory,
+                &mut settings,
+                &mut studio,
+            );
             {
                 let mut cfg = state.config.write().await;
                 cfg.studio.generation = settings.clone();
                 cfg.studio.pinned_loras = studio.pinned_loras.clone();
             }
             let _ = state.persist_secrets().await;
-            if let Some(base) = crate::reproduce::installed_checkpoint_for_image(&image, &inventory) {
+            if let Some(base) = crate::reproduce::installed_checkpoint_for_image(&image, &inventory)
+            {
                 if let Some(w) = state.worker.read().await.as_ref() {
                     let _ = w
                         .set_active_base(&base.path, image.checkpoint.as_deref())
@@ -3211,7 +3217,11 @@ async fn execute_chat_action(
                 }
             }
             write_generation(state, &settings).await;
-            action_ok(ty, &action.args, serde_json::to_value(&out).unwrap_or(json!({})))
+            action_ok(
+                ty,
+                &action.args,
+                serde_json::to_value(&out).unwrap_or(json!({})),
+            )
         }
         other => json!({
             "type": other,
@@ -3262,11 +3272,7 @@ async fn civitai_install_inner(
             .ok_or_else(|| ApiError::Msg("downloadUrl or versionId required to install".into()))?;
         let civ = state.civitai.read().await;
         let resolved = civ
-            .resolve_version_download(
-                version_id,
-                req.file_id,
-                req.file_hash.as_deref(),
-            )
+            .resolve_version_download(version_id, req.file_id, req.file_hash.as_deref())
             .await
             .map_err(ApiError::from)?;
         req.download_url = resolved.download_url;
@@ -3767,7 +3773,7 @@ fn query_display(word: &str) -> &str {
 }
 
 fn query_listed(key: &str, list: &[&str]) -> bool {
-    list.iter().any(|w| *w == key)
+    list.contains(&key)
 }
 
 struct QueryTok {
@@ -5450,7 +5456,7 @@ async fn run_generate(state: &AppState, mut req: GenerateRequest) -> ApiResult<s
     // LoRAs only apply on the local worker — prefer local when weights are pinned and a worker exists.
     if !req.loras.is_empty()
         && (req.backend.is_none() || req.backend.as_deref() == Some("auto"))
-        && local_worker_ready(&state).await
+        && local_worker_ready(state).await
     {
         req.backend = Some("local".into());
     }
@@ -5502,7 +5508,7 @@ async fn run_generate(state: &AppState, mut req: GenerateRequest) -> ApiResult<s
     // Cloud image generation still uses the configured chat model.
     if crate::prefs::enhance_enabled(&enhance) {
         let modality_for_writer = resolve_generate_modality(&req);
-        let worker_ready = local_worker_ready(&state).await;
+        let worker_ready = local_worker_ready(state).await;
         // Local stills, and Auto GIF (the worker path), use the local writer.
         // Ordinary text stays on the baseline model. Adult text uses Cydonia/Dolphin.
         let local =
@@ -5512,7 +5518,7 @@ async fn run_generate(state: &AppState, mut req: GenerateRequest) -> ApiResult<s
         } else {
             "prompt-prose"
         };
-        let mut system = load_instruction_toned(&state, mode).await;
+        let mut system = load_instruction_toned(state, mode).await;
         let path = if local {
             Some(crate::router::local_enhance_path(
                 &req.prompt,
@@ -6236,7 +6242,9 @@ pub async fn gallery_apply(
         }
     }
     write_generation(&state, &settings).await;
-    Ok(Json(json!({ "applied": out, "meta": meta, "persisted": persisted })))
+    Ok(Json(
+        json!({ "applied": out, "meta": meta, "persisted": persisted }),
+    ))
 }
 
 pub async fn reproduction_community_apply(
@@ -6246,7 +6254,8 @@ pub async fn reproduction_community_apply(
     let inventory = studio_inventory(&state).await;
     let mut settings = state.config.read().await.studio.generation.clone();
     let mut studio = state.config.read().await.studio.clone();
-    let out = crate::reproduce::apply_community_image(&image, &inventory, &mut settings, &mut studio);
+    let out =
+        crate::reproduce::apply_community_image(&image, &inventory, &mut settings, &mut studio);
     {
         let mut cfg = state.config.write().await;
         cfg.studio.generation = settings.clone();
@@ -6762,7 +6771,9 @@ pub async fn civitai_media(
 ) -> ApiResult<Response> {
     let url = q.url.trim();
     if url.is_empty() || !crate::civitai::civitai_media_url_ok(url) {
-        return Err(ApiError::Msg("url must be https on image.civitai.com".into()));
+        return Err(ApiError::Msg(
+            "url must be https on image.civitai.com".into(),
+        ));
     }
     let civ = state.civitai.read().await;
     let (bytes, ct) = civ
@@ -7253,7 +7264,9 @@ pub async fn generation_meta_put(
         let _ = state.persist_secrets().await;
     }
     let pins = state.config.read().await.studio.pinned_loras.clone();
-    Ok(Json(json!({ "settings": settings, "pinnedLoras": pins, "persisted": true })))
+    Ok(Json(
+        json!({ "settings": settings, "pinnedLoras": pins, "persisted": true }),
+    ))
 }
 
 pub async fn studio_get(State(state): State<AppState>) -> Json<crate::studio::StudioPrefs> {
@@ -7817,7 +7830,7 @@ mod route_footer_tests {
         assert!(!installed_matches_search_type(&emb, "VAE"));
         assert!(installed_matches_search_type(&vae, "VAE"));
 
-        let installed = vec![lora, ckpt];
+        let installed = [lora, ckpt];
         let kept: Vec<_> = installed
             .iter()
             .filter(|a| installed_matches_search_type(a, "LORA"))

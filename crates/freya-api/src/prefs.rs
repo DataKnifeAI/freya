@@ -1,7 +1,7 @@
 //! OpenRouter privacy prefs (real API `provider` knobs) + Freya-side alignment / chat-vendor filters.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 /// Freya-side chat picker vendor inclusion (not OpenRouter `provider.only` / `provider.ignore`).
 ///
@@ -442,6 +442,7 @@ pub fn inject_provider(body: &mut Value, prefs: &PrivacyPrefs) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn provider_json_omits_defaults() {
@@ -583,10 +584,7 @@ mod tests {
             resolve_generate_enhance(Some("prompt-sd"), Some("off"), false),
             "prompt-sd"
         );
-        assert_eq!(
-            resolve_generate_enhance(None, Some("off"), false),
-            "off"
-        );
+        assert_eq!(resolve_generate_enhance(None, Some("off"), false), "off");
         assert_eq!(resolve_generate_enhance(None, None, false), "auto");
     }
 }

@@ -1,3 +1,6 @@
+// Binary crate: helpers are shared across modules / MCP-shaped APIs and trip dead_code under -D warnings.
+#![allow(dead_code)]
+
 mod auto_matrix;
 mod base_models;
 mod civitai;

@@ -61,7 +61,11 @@ pub fn model_for(role: &str, strict: bool, alignment: &str, cost: &str) -> Strin
         "video" => &matrix.video,
         _ => &matrix.agent,
     };
-    let align = if strict { &privacy.zdr } else { &privacy.default };
+    let align = if strict {
+        &privacy.zdr
+    } else {
+        &privacy.default
+    };
     let row = match alignment {
         "safety" => &align.safety,
         "uncensored" => &align.uncensored,
@@ -192,9 +196,7 @@ fn small_fallback() -> AutoMatrix {
             "google/veo-3.1-fast",
             "x-ai/grok-imagine-video",
         ),
-        notes: vec![
-            "Small built-in matrix. packs/auto-models.json was missing or invalid.".into(),
-        ],
+        notes: vec!["Small built-in matrix. packs/auto-models.json was missing or invalid.".into()],
     }
 }
 
@@ -206,7 +208,10 @@ mod tests {
     fn packs_file_fills_every_cell() {
         let path = repo_packs_file();
         let matrix = read_matrix(&path).expect("packs/auto-models.json");
-        assert!(matrix.notes.iter().any(|n| n.contains("video") && n.contains("ZDR")));
+        assert!(matrix
+            .notes
+            .iter()
+            .any(|n| n.contains("video") && n.contains("ZDR")));
         let roles = [&matrix.router, &matrix.agent, &matrix.image, &matrix.video];
         assert_eq!(roles.len(), 4);
         assert!(matrix_complete(&matrix));
@@ -235,7 +240,10 @@ mod tests {
     #[test]
     fn missing_file_uses_small_fallback() {
         let matrix = matrix_from_packs(Path::new("/tmp/freya-auto-matrix-missing"));
-        assert_eq!(matrix.agent.default.balanced.low, matrix.agent.default.balanced.max);
+        assert_eq!(
+            matrix.agent.default.balanced.low,
+            matrix.agent.default.balanced.max
+        );
         assert!(!matrix.video.default.safety.medium.is_empty());
         assert!(!matrix.video.zdr.uncensored.max.is_empty());
     }

@@ -848,6 +848,7 @@ async fn ensure_ingress(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn patch_status(
     ctx: &Ctx,
     ns: &str,

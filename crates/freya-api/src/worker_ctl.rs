@@ -117,9 +117,7 @@ pub async fn start(container: &str, unit: &str) -> Result<RuntimeStatus, String>
                 let err = String::from_utf8_lossy(&out.stderr);
                 return Err(format!("docker start: {err}"));
             }
-            Ok(docker_status(container)
-                .await
-                .unwrap_or(detected))
+            Ok(docker_status(container).await.unwrap_or(detected))
         }
         RuntimeKind::Systemd => {
             let out = Command::new("systemctl")
@@ -151,9 +149,7 @@ pub async fn stop(container: &str, unit: &str) -> Result<RuntimeStatus, String> 
                 let err = String::from_utf8_lossy(&out.stderr);
                 return Err(format!("docker stop: {err}"));
             }
-            Ok(docker_status(container)
-                .await
-                .unwrap_or(detected))
+            Ok(docker_status(container).await.unwrap_or(detected))
         }
         RuntimeKind::Systemd => {
             let out = Command::new("systemctl")

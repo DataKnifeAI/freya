@@ -14,13 +14,10 @@ pub async fn sync_api_token_secret(token: &str) -> anyhow::Result<bool> {
     if secret_name.trim().is_empty() {
         return Ok(false);
     }
-    let secret_key =
-        std::env::var("FREYA_API_TOKEN_SECRET_KEY").unwrap_or_else(|_| "token".into());
+    let secret_key = std::env::var("FREYA_API_TOKEN_SECRET_KEY").unwrap_or_else(|_| "token".into());
     let namespace = resolve_namespace()?;
-    let sa_token = std::fs::read_to_string(
-        "/var/run/secrets/kubernetes.io/serviceaccount/token",
-    )
-    .context("read in-cluster service account token")?;
+    let sa_token = std::fs::read_to_string("/var/run/secrets/kubernetes.io/serviceaccount/token")
+        .context("read in-cluster service account token")?;
     let host = std::env::var("KUBERNETES_SERVICE_HOST")
         .context("KUBERNETES_SERVICE_HOST (not in-cluster?)")?;
     let port = std::env::var("KUBERNETES_SERVICE_PORT").unwrap_or_else(|_| "443".into());
@@ -38,9 +35,7 @@ pub async fn sync_api_token_secret(token: &str) -> anyhow::Result<bool> {
     let body = serde_json::json!({
         "data": { secret_key: b64 }
     });
-    let url = format!(
-        "https://{host}:{port}/api/v1/namespaces/{namespace}/secrets/{secret_name}"
-    );
+    let url = format!("https://{host}:{port}/api/v1/namespaces/{namespace}/secrets/{secret_name}");
     let res = client
         .patch(&url)
         .header(
@@ -76,10 +71,8 @@ fn resolve_namespace() -> anyhow::Result<String> {
             return Ok(ns);
         }
     }
-    let ns = std::fs::read_to_string(
-        "/var/run/secrets/kubernetes.io/serviceaccount/namespace",
-    )
-    .context("read in-cluster namespace")?;
+    let ns = std::fs::read_to_string("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
+        .context("read in-cluster namespace")?;
     let ns = ns.trim().to_string();
     if ns.is_empty() {
         return Err(anyhow!("empty in-cluster namespace"));

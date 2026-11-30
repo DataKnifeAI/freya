@@ -2133,6 +2133,10 @@ function groupInstalledAssets(assets) {
 }
 
 function assetSearchHaystack(item) {
+  const checkpointName =
+    typeof item?.checkpoint === "string"
+      ? item.checkpoint
+      : item?.checkpoint?.name || item?.checkpoint?.modelName || "";
   return [
     item?.name,
     item?.baseModel,
@@ -2140,10 +2144,36 @@ function assetSearchHaystack(item) {
     item?.kind,
     item?.triggerWord,
     item?.path,
+    // Community image favorites
+    item?.prompt,
+    item?.negativePrompt,
+    item?.negative,
+    item?.modelName,
+    checkpointName,
+    item?.sampler,
   ]
     .filter(Boolean)
     .join(" ")
     .toLowerCase();
+}
+
+/** favoritedAt ISO, installedAt unix secs (worker), or updatedAt ISO → ms. */
+function assetRecencyMs(item) {
+  const raw = item?.favoritedAt ?? item?.installedAt ?? item?.updatedAt ?? "";
+  if (raw == null || raw === "") return 0;
+  const n = Number(raw);
+  if (Number.isFinite(n) && n > 0) {
+    // Worker emits unix seconds; ISO millis are much larger.
+    if (n < 1e12) return Math.round(n * 1000);
+    return Math.round(n);
+  }
+  const parsed = Date.parse(String(raw));
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function assetDownloadCount(item) {
+  const n = Number(item?.stats?.downloadCount ?? item?.downloadCount);
+  return Number.isFinite(n) ? n : null;
 }
 
 function filterSortLibraryItems(items, { query = "", type = "all", sort = "recent", mode = "favorites" } = {}) {
@@ -2151,31 +2181,41 @@ function filterSortLibraryItems(items, { query = "", type = "all", sort = "recen
   let out = (items || []).slice();
   if (type && type !== "all") {
     if (mode === "favorites") {
-      out = out.filter((item) => favoriteTypeId(item) === type);
+      if (type === "Images") {
+        out = out.filter((item) => item?.kind === "community-image");
+      } else {
+        out = out.filter(
+          (item) => item?.kind !== "community-image" && favoriteTypeId(item) === type,
+        );
+      }
     } else {
       out = out.filter((item) => installedSectionId(item) === type);
     }
   }
   if (q) out = out.filter((item) => assetSearchHaystack(item).includes(q));
   const nameCmp = (a, b) =>
-    String(a?.name || "").localeCompare(String(b?.name || ""), undefined, { sensitivity: "base" });
+    String(a?.name || a?.modelName || a?.prompt || "").localeCompare(
+      String(b?.name || b?.modelName || b?.prompt || ""),
+      undefined,
+      { sensitivity: "base" },
+    );
   if (sort === "name") {
     out.sort(nameCmp);
   } else if (sort === "downloads") {
     out.sort((a, b) => {
-      const da = Number(a?.stats?.downloadCount);
-      const db = Number(b?.stats?.downloadCount);
-      const hasA = Number.isFinite(da);
-      const hasB = Number.isFinite(db);
+      const da = assetDownloadCount(a);
+      const db = assetDownloadCount(b);
+      const hasA = da != null;
+      const hasB = db != null;
       if (hasA && hasB && da !== db) return db - da;
       if (hasA !== hasB) return hasA ? -1 : 1;
       return nameCmp(a, b);
     });
   } else {
-    // recently added — favoritedAt / keep list order (newest first for favorites)
+    // recently added — favoritedAt / worker installedAt (mtime) / updatedAt
     out.sort((a, b) => {
-      const ta = Date.parse(a?.favoritedAt || a?.installedAt || a?.updatedAt || "") || 0;
-      const tb = Date.parse(b?.favoritedAt || b?.installedAt || b?.updatedAt || "") || 0;
+      const ta = assetRecencyMs(a);
+      const tb = assetRecencyMs(b);
       if (ta !== tb) return tb - ta;
       return 0;
     });
@@ -6416,12 +6456,13 @@ export default function App() {
       return;
     }
 
+    // Always abort prior first-page and append fetches so stale pages cannot merge.
+    civitaiAbortRef.current?.abort();
     if (!append) {
-      civitaiAbortRef.current?.abort();
       civitaiSearchPagerRef.current = { key, cursor: null, done: true };
     }
     const ac = new AbortController();
-    if (!append) civitaiAbortRef.current = ac;
+    civitaiAbortRef.current = ac;
     civitaiSearchFlightRef.current = true;
 
     const already = append
@@ -6434,6 +6475,7 @@ export default function App() {
       civitaiSearchPagerRef.current = { key, cursor: null, done: true };
       civitaiSearchFlightRef.current = false;
       setCivitaiSearchMore(false);
+      if (civitaiAbortRef.current === ac) civitaiAbortRef.current = null;
       return;
     }
 
@@ -6452,8 +6494,9 @@ export default function App() {
       if (baseModels) params.set("baseModels", baseModels);
       if (cursor) params.set("cursor", cursor);
       const data = await api(`/v1/civitai/search?${params}`, { signal: ac.signal });
-      if (ac.signal.aborted) return;
-      if (civitaiSearchPagerRef.current.key && append && civitaiSearchPagerRef.current.key !== key) {
+      if (ac.signal.aborted || civitaiAbortRef.current !== ac) return;
+      // Discard when a newer search key replaced this request mid-flight.
+      if (civitaiSearchPagerRef.current.key && civitaiSearchPagerRef.current.key !== key) {
         return;
       }
       const incoming = data.items || [];
@@ -6479,15 +6522,15 @@ export default function App() {
       };
       lastCivitaiSearchQRef.current = q;
     } catch (e) {
-      if (e?.name === "AbortError" || ac.signal.aborted) return;
+      if (e?.name === "AbortError" || ac.signal.aborted || civitaiAbortRef.current !== ac) return;
       if (!append) setError(e.message);
       civitaiSearchPagerRef.current = { ...civitaiSearchPagerRef.current, done: true };
     } finally {
-      civitaiSearchFlightRef.current = false;
-      setCivitaiSearchMore(false);
-      if (!append && civitaiAbortRef.current === ac) {
+      if (civitaiAbortRef.current === ac) {
+        civitaiSearchFlightRef.current = false;
         civitaiAbortRef.current = null;
-        setBusy(false);
+        setCivitaiSearchMore(false);
+        if (!append) setBusy(false);
       }
     }
   };
@@ -9364,14 +9407,20 @@ export default function App() {
                   ) : null}
                   {(() => {
                     const typeForList =
-                      favoritesTypeFilter !== "all" ? favoritesTypeFilter : activeFavoriteType;
+                      favoritesTypeFilter !== "all" ? favoritesTypeFilter : "all";
                     const showImages = typeForList === "Images";
                     const source = showImages
                       ? imageFavorites
-                      : favorites.filter(
-                          (item) =>
-                            item?.kind !== "community-image" && favoriteTypeId(item) === typeForList,
-                        );
+                      : typeForList === "all"
+                        ? [
+                            ...favorites.filter((item) => item?.kind !== "community-image"),
+                            ...imageFavorites,
+                          ]
+                        : favorites.filter(
+                            (item) =>
+                              item?.kind !== "community-image" &&
+                              favoriteTypeId(item) === typeForList,
+                          );
                     const filtered = filterSortLibraryItems(source, {
                       query: favoritesQuery,
                       type: "all",
@@ -9397,6 +9446,29 @@ export default function App() {
                         <ul className="agent-gallery-list">
                           {filtered.map((item) => renderCommunityTile(item))}
                         </ul>
+                      );
+                    }
+                    if (typeForList === "all") {
+                      const images = filtered.filter((item) => item?.kind === "community-image");
+                      const models = filtered.filter((item) => item?.kind !== "community-image");
+                      return (
+                        <>
+                          {models.length ? (
+                            <div className="lora-row">
+                              {models.map((item) =>
+                                renderLoraCard(item, {
+                                  pinLabel: "Pin to session",
+                                  onAfterPin: () => setTab("gallery"),
+                                }),
+                              )}
+                            </div>
+                          ) : null}
+                          {images.length ? (
+                            <ul className="agent-gallery-list" style={{ marginTop: "0.75rem" }}>
+                              {images.map((item) => renderCommunityTile(item))}
+                            </ul>
+                          ) : null}
+                        </>
                       );
                     }
                     return (
@@ -9559,12 +9631,27 @@ export default function App() {
                   </div>
                   <div className="installed-sections">
                     {groupInstalledAssets(
-                      filterSortLibraryItems(installedAssets, {
-                        query: installedQuery,
-                        type: installedTypeFilter,
-                        sort: installedSort,
-                        mode: "installed",
-                      }),
+                      filterSortLibraryItems(
+                        installedAssets.map((asset) => {
+                          const fav = favorites.find((f) => favoriteAssetsMatch(f, asset));
+                          const downloads =
+                            assetDownloadCount(asset) ?? assetDownloadCount(fav);
+                          return {
+                            ...asset,
+                            stats:
+                              downloads != null
+                                ? { ...(asset.stats || {}), downloadCount: downloads }
+                                : asset.stats || fav?.stats || null,
+                            installedAt: asset.installedAt ?? asset.installed_at ?? null,
+                          };
+                        }),
+                        {
+                          query: installedQuery,
+                          type: installedTypeFilter,
+                          sort: installedSort,
+                          mode: "installed",
+                        },
+                      ),
                     ).map((section) => (
                       <section key={section.id} className="installed-section" aria-label={section.title}>
                         <h3 className="installed-section-title">
