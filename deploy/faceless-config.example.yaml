@@ -8,6 +8,12 @@
 cluster: prd-apps
 context: prd-apps
 kubeconfig_var: PRD_APPS_KUBECONFIG
+# Operator Deployment namespace (config/default)
 namespace: freya-system
+# FreyaStudio CR (config/samples/freya_v1alpha1_freyastudio.yaml)
+studio_namespace: freya
+studio_name: freya
+# FreyaDiffusionWorker CR (config/samples/freya_v1alpha1_freyadiffusionworker_*.yaml)
+worker_name: freya-gpu
 harbor_project: library
 version_scheme: semver

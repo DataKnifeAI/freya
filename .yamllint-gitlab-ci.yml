@@ -1,0 +1,19 @@
+# Minimal yamllint config for GitLab CI files: catch duplicate job keys
+# without enforcing style that fights GitLab CI idioms.
+extends: default
+rules:
+  key-duplicates: enable
+  line-length: disable
+  comments: disable
+  comments-indentation: disable
+  document-start: disable
+  truthy: disable
+  braces: disable
+  brackets: disable
+  colons: disable
+  commas: disable
+  hyphens: disable
+  indentation: disable
+  empty-lines: disable
+  new-line-at-end-of-file: disable
+  trailing-spaces: disable

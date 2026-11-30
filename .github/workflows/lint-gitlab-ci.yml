@@ -1,0 +1,27 @@
+# Thin Freya caller — reusable workflow lives in DataKnifeAI/github-workflows.
+name: Lint GitLab CI
+
+on:
+  push:
+    paths:
+      - ".gitlab-ci.yml"
+      - "legacy/.gitlab-ci.yml"
+      - ".yamllint-gitlab-ci.yml"
+      - ".github/workflows/lint-gitlab-ci.yml"
+  pull_request:
+    paths:
+      - ".gitlab-ci.yml"
+      - "legacy/.gitlab-ci.yml"
+      - ".yamllint-gitlab-ci.yml"
+      - ".github/workflows/lint-gitlab-ci.yml"
+
+jobs:
+  lint-root:
+    uses: DataKnifeAI/github-workflows/.github/workflows/reusable-lint-gitlab-ci.yml@main
+    with:
+      path: .gitlab-ci.yml
+
+  lint-legacy:
+    uses: DataKnifeAI/github-workflows/.github/workflows/reusable-lint-gitlab-ci.yml@main
+    with:
+      path: legacy/.gitlab-ci.yml
