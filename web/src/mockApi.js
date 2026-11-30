@@ -286,7 +286,7 @@ function mockCard(partial) {
     fileFormat: defaultFile?.format,
     creator: "freya-mock",
     civitaiUrl: `${
-      partial.nsfw === true || Number(partial.nsfwLevel) > 1
+      partial.nsfw === true || Number(partial.nsfwLevel) >= 4
         ? "https://civitai.red"
         : "https://civitai.com"
     }/models/${partial.id}?modelVersionId=${modelVersions[0]?.id || versionId}`,
@@ -305,12 +305,28 @@ function mockCard(partial) {
 }
 
 function toPublicCard(card) {
-  const { tags: _t, ...rest } = card;
-  return rest;
+  // Keep tags for library filter options (Favorites / Installed / Search).
+  return card;
 }
 
 /** Mock Civitai catalog — brand demo query hits winged / fantasy warrior assets. */
 const CIVITAI_CATALOG = [
+  mockCard({
+    id: 1471666,
+    name: "Commission Betty Grof Adventure Time Illustrious",
+    modelType: "LORA",
+    baseModel: "Illustrious",
+    versionId: 2170362,
+    nsfw: false,
+    nsfwLevel: 1,
+    downloadUrl: "https://civitai.com/api/download/models/2170362",
+    examplePrompt: "Betty Grof from Adventure Time, portrait, soft light",
+    thumbnailUrl: svgDataUrl("Betty Grof", "LORA · Illustrious", 210),
+    triggerWord: "bettygrof",
+    // Joined phrase exercises tag-word splitting in the library filter bar.
+    tags: ["adventure time", "character", "cartoon style"],
+    creator: "commission-artist",
+  }),
   mockCard({
     id: 901,
     name: "Eagle Wing Warrior",

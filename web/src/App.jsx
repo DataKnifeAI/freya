@@ -219,19 +219,6 @@ const CIVITAI_SUBVIEWS = ["search", "favorites", "installed", "downloads"];
 const CIVITAI_SEARCH_DEBOUNCE_MS = 350;
 /** Must match Civitai `types=` enum (no LyCORIS — those models are typed LoCon). */
 const CIVITAI_SEARCH_TYPES = "LORA,LoCon,DoRA,Checkpoint,TextualInversion,VAE";
-const CIVITAI_SEARCH_TYPE_CHIPS = [
-  { id: "LORA", label: "LORA" },
-  { id: "LoCon", label: "LoCon/LyCORIS" },
-  { id: "DoRA", label: "DoRA" },
-  { id: "Checkpoint", label: "Checkpoint" },
-  { id: "TextualInversion", label: "TI" },
-  { id: "VAE", label: "VAE" },
-];
-const CIVITAI_SEARCH_SORTS = [
-  { id: "Most Downloaded", label: "Most Downloaded" },
-  { id: "Highest Rated", label: "Highest Rated" },
-  { id: "Newest", label: "Newest" },
-];
 /** Page size for Agent → Search infinite scroll (cap is freya.civitaiSearchLimit). */
 const CIVITAI_SEARCH_PAGE_SIZE = 20;
 const CIVITAI_SEARCH_LIMIT_KEY = "freya.civitaiSearchLimit";
@@ -1535,27 +1522,59 @@ function dedupeFavoriteAssets(list) {
   return out;
 }
 
-/** NSFW model pages open on civitai.red. SFW pages stay on civitai.com. */
+/** Parse Civitai nsfwLevel (number or label) → numeric browsing level. */
+function civitaiNsfwLevelNumber(level) {
+  if (level == null || level === "") return null;
+  const n = Number(level);
+  if (Number.isFinite(n)) return n;
+  const label = String(level).trim().toLowerCase();
+  if (!label || label === "none" || label === "pg" || label === "sfw") return 1;
+  if (label === "soft" || label === "pg13" || label === "pg-13") return 2;
+  if (label === "mature" || label === "r") return 4;
+  if (label === "x") return 8;
+  if (label === "xxx") return 16;
+  return null;
+}
+
+/**
+ * Model page host: Soft (2) stays on .com; Mature/X (level ≥ 4) or explicit nsfw → .red.
+ * A saved civitaiUrl host always wins over heuristics.
+ */
 function modelPageIsNsfw(item, version) {
   if (!item && !version) return false;
-  if (item?.nsfw === true || version?.nsfw === true) return true;
-  if (
-    [item?.nsfwLevel, version?.nsfwLevel].some((level) => {
-      const n = Number(level);
-      return Number.isFinite(n) && n > 1;
-    })
-  ) {
-    return true;
-  }
-  // Favorites/Installed often lack nsfw flags — honor a stored .red page URL.
+  // Favorites/Installed: honor a stored page URL when present.
   const raw = item?.civitaiUrl;
-  if (!raw) return false;
-  try {
-    const host = new URL(String(raw)).hostname.toLowerCase();
-    return host === "civitai.red" || host.endsWith(".civitai.red");
-  } catch {
-    return false;
+  if (raw) {
+    try {
+      const host = new URL(String(raw)).hostname.toLowerCase();
+      if (host === "civitai.red" || host.endsWith(".civitai.red")) return true;
+      if (host === "civitai.com" || host.endsWith(".civitai.com")) return false;
+    } catch {
+      /* fall through */
+    }
   }
+  if (item?.nsfw === true || version?.nsfw === true) return true;
+  return [item?.nsfwLevel, version?.nsfwLevel].some((level) => {
+    const n = civitaiNsfwLevelNumber(level);
+    return n != null && n >= 4;
+  });
+}
+
+/** Origin host from a civitai.com / civitai.red URL, or null. */
+function civitaiHostFromUrl(raw) {
+  if (!raw) return null;
+  try {
+    const hostName = new URL(String(raw)).hostname.toLowerCase();
+    if (hostName === "civitai.red" || hostName.endsWith(".civitai.red")) {
+      return "https://civitai.red";
+    }
+    if (hostName === "civitai.com" || hostName.endsWith(".civitai.com")) {
+      return "https://civitai.com";
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
 }
 
 /** Model page URL, including modelVersionId when we have a version id. */
@@ -1564,8 +1583,10 @@ function civitaiModelPageUrl(item, versionId) {
   const id = resolveCivitaiModelId(item);
   const vid = versionId ?? item.versionId ?? item.modelVersionId;
   const hasVid = vid != null && vid !== "" && Number(vid) > 0;
+  // Prefer the source / saved URL host so Soft .com pages are not rewritten to .red.
+  const savedHost = civitaiHostFromUrl(item.civitaiUrl);
   const nsfw = modelPageIsNsfw(item, versionId ? { id: versionId } : null);
-  const host = nsfw ? "https://civitai.red" : "https://civitai.com";
+  const host = savedHost || (nsfw ? "https://civitai.red" : "https://civitai.com");
   if (id == null) {
     const raw = item.civitaiUrl;
     if (!raw) return null;
@@ -1579,7 +1600,7 @@ function civitaiModelPageUrl(item, versionId) {
         hostName.endsWith(".civitai.red");
       if (!civitaiHost) return raw;
       u.protocol = "https:";
-      u.hostname = nsfw ? "civitai.red" : "civitai.com";
+      u.hostname = host.replace(/^https:\/\//, "");
       if (hasVid) u.searchParams.set("modelVersionId", String(vid));
       return u.toString();
     } catch {
@@ -1600,7 +1621,100 @@ function civitaiLinkTone(url, item) {
   } catch {
     /* fall through to the image flag */
   }
-  return item?.nsfw ? "nsfw" : "sfw";
+  return modelPageIsNsfw(item) ? "nsfw" : "sfw";
+}
+
+/** Normalize stats blob for favorites / library filters. */
+function assetStatsBlob(item) {
+  if (!item) return null;
+  if (item.stats && (item.stats.downloadCount != null || item.stats.thumbsUpCount != null)) {
+    return {
+      downloadCount: item.stats.downloadCount ?? null,
+      thumbsUpCount: item.stats.thumbsUpCount ?? null,
+    };
+  }
+  const downloads = item.downloadCount;
+  const thumbs = item.thumbsUp ?? item.thumbsUpCount;
+  if (downloads == null && thumbs == null) return null;
+  return {
+    downloadCount: downloads ?? null,
+    thumbsUpCount: thumbs ?? null,
+  };
+}
+
+/** Persistable favorite row with fields needed for filter / sort / group / link tone. */
+function favoriteRecordFromItem(item, favoritedAt = new Date().toISOString()) {
+  const civitaiId = resolveCivitaiModelId(item);
+  // Prefer the source civitaiUrl host (.com vs .red) over heuristics.
+  const pageUrl =
+    civitaiModelPageUrl({
+      ...item,
+      civitaiUrl: item.civitaiUrl || null,
+    }) ||
+    item.civitaiUrl ||
+    (civitaiId ? `https://civitai.com/models/${civitaiId}` : null);
+  const versionCreated =
+    item?.modelVersions?.find((v) => String(v?.id) === String(item?.versionId))?.createdAt ||
+    item?.modelVersions?.[0]?.createdAt ||
+    null;
+  return {
+    id: civitaiId ?? item.id,
+    modelId: civitaiId ?? item.modelId ?? null,
+    versionId: item.versionId ?? item.modelVersionId ?? null,
+    name: item.name,
+    modelType: item.modelType,
+    downloadUrl: item.downloadUrl,
+    thumbnailUrl: item.thumbnailUrl,
+    triggerWord: item.triggerWord || item.trainedWords?.[0],
+    baseModel: item.baseModel || null,
+    creator: assetAuthor(item) || item.creator || "",
+    nsfw: modelPageIsNsfw({ ...item, civitaiUrl: pageUrl || item.civitaiUrl }),
+    nsfwLevel: item.nsfwLevel,
+    civitaiUrl: pageUrl,
+    trainedWords: item.trainedWords,
+    tags: assetTags(item),
+    stats: assetStatsBlob(item),
+    publishedAt: item.publishedAt || item.createdAt || versionCreated || null,
+    createdAt: item.createdAt || versionCreated || null,
+    favoritedAt,
+  };
+}
+
+/** Merge live Civitai detail/search fields onto a stored favorite (backfill). */
+function mergeFavoriteFromLive(fav, live) {
+  if (!fav || !live) return fav;
+  const snap = favoriteRecordFromItem(live, fav.favoritedAt || new Date().toISOString());
+  const tags = snap.tags?.length ? snap.tags : fav.tags || [];
+  const stats = snap.stats || fav.stats || null;
+  const next = {
+    ...fav,
+    name: snap.name || fav.name,
+    modelType: snap.modelType || fav.modelType,
+    baseModel: snap.baseModel || fav.baseModel || null,
+    creator: snap.creator || fav.creator || "",
+    nsfw: snap.nsfw,
+    nsfwLevel: snap.nsfwLevel ?? fav.nsfwLevel,
+    civitaiUrl: snap.civitaiUrl || fav.civitaiUrl || null,
+    trainedWords: snap.trainedWords?.length ? snap.trainedWords : fav.trainedWords,
+    tags,
+    stats,
+    publishedAt: snap.publishedAt || fav.publishedAt || null,
+    createdAt: snap.createdAt || fav.createdAt || null,
+    thumbnailUrl: fav.thumbnailUrl || snap.thumbnailUrl || null,
+    downloadUrl: fav.downloadUrl || snap.downloadUrl || null,
+    versionId: fav.versionId ?? snap.versionId ?? null,
+    modelId: fav.modelId ?? snap.modelId ?? null,
+  };
+  const same =
+    next.creator === fav.creator &&
+    next.civitaiUrl === fav.civitaiUrl &&
+    Boolean(next.nsfw) === Boolean(fav.nsfw) &&
+    next.baseModel === fav.baseModel &&
+    JSON.stringify(next.tags || []) === JSON.stringify(fav.tags || []) &&
+    JSON.stringify(next.stats || null) === JSON.stringify(fav.stats || null) &&
+    next.publishedAt === fav.publishedAt &&
+    next.modelType === fav.modelType;
+  return same ? fav : next;
 }
 
 function recommendedResourceCard(rec) {
@@ -2061,11 +2175,11 @@ const IconStar = ({ filled = false }) => (
     <path d="m12 3.2 2.4 4.9 5.4.8-3.9 3.8.9 5.4L12 15.6 7.2 18.1l.9-5.4-3.9-3.8 5.4-.8L12 3.2z" />
   </Svg>
 );
-/** Thumbtack — session pin (not a pushpin/needle). */
+/** Map pin — session pin (standard location pin, clearer than a thumbtack). */
 const IconPin = () => (
   <Svg>
-    <path d="M12 3.5c-1.6 0-2.9 1.2-2.9 2.8 0 1.1.6 2.1 1.5 2.5V14l-3.2 3.2c-.3.3-.1.8.3.8h8.6c.4 0 .6-.5.3-.8L13.4 14V8.8c.9-.4 1.5-1.4 1.5-2.5C14.9 4.7 13.6 3.5 12 3.5z" />
-    <path d="M12 17.5v3" />
+    <path d="M12 21s7-4.35 7-11a7 7 0 1 0-14 0c0 6.65 7 11 7 11z" />
+    <circle cx="12" cy="10" r="2.5" />
   </Svg>
 );
 const IconDownload = () => (
@@ -2204,23 +2318,39 @@ function assetAuthor(item) {
   ).trim();
 }
 
+/** Unique individual tag words (never joined phrases / trainedWords). */
 function assetTags(item) {
-  const words = [
-    ...(Array.isArray(item?.trainedWords) ? item.trainedWords : []),
-    ...(Array.isArray(item?.tags) ? item.tags : []),
-    item?.triggerWord,
-  ];
-  return [
-    ...new Set(
-      words
-        .map((s) => String(s || "").trim())
-        .filter(Boolean),
-    ),
-  ];
+  const raw = [];
+  if (Array.isArray(item?.tags)) {
+    for (const t of item.tags) {
+      if (t && typeof t === "object" && t.name != null) raw.push(String(t.name));
+      else if (t != null) raw.push(String(t));
+    }
+  } else if (typeof item?.tags === "string" && item.tags.trim()) {
+    raw.push(item.tags);
+  }
+  const words = [];
+  for (const s of raw) {
+    for (const part of String(s).split(/[\s,;/|]+/)) {
+      const w = part.trim();
+      if (w) words.push(w);
+    }
+  }
+  return uniqueSortedLabels(words);
 }
 
+/** Display / secondary sort name (LoRA or asset title). */
 function assetModelLabel(item) {
   return String(item?.name || item?.modelName || item?.prompt || "").trim();
+}
+
+/** Filter + group-by "Model" = base model family (e.g. Illustrious XL), not LoRA name. */
+function assetBaseModelLabel(item) {
+  const checkpointName =
+    typeof item?.checkpoint === "string"
+      ? item.checkpoint
+      : item?.checkpoint?.name || item?.checkpoint?.modelName || "";
+  return String(item?.baseModel || checkpointName || "").trim();
 }
 
 function assetTypeLabel(item) {
@@ -2246,6 +2376,7 @@ function assetSearchHaystack(item) {
     item?.triggerWord,
     item?.path,
     assetAuthor(item),
+    assetTags(item).join(" "),
     // Community image favorites
     item?.prompt,
     item?.negativePrompt,
@@ -2368,13 +2499,17 @@ function filterSortLibraryItems(
   }
   if (modelList.length) {
     out = out.filter((item) => {
-      const m = assetModelLabel(item).toLowerCase();
+      const m = assetBaseModelLabel(item).toLowerCase();
       return m && modelList.some((want) => m === want);
     });
   }
   if (q) out = out.filter((item) => assetSearchHaystack(item).includes(q));
   const nameCmp = (a, b) =>
     assetModelLabel(a).localeCompare(assetModelLabel(b), undefined, { sensitivity: "base" });
+  const baseCmp = (a, b) =>
+    assetBaseModelLabel(a).localeCompare(assetBaseModelLabel(b), undefined, {
+      sensitivity: "base",
+    }) || nameCmp(a, b);
   const authorCmp = (a, b) =>
     assetAuthor(a).localeCompare(assetAuthor(b), undefined, { sensitivity: "base" }) || nameCmp(a, b);
   const typeCmp = (a, b) =>
@@ -2389,7 +2524,7 @@ function filterSortLibraryItems(
   };
   const sortKey = sort === "name" || sort === "recent" ? (sort === "name" ? "model" : "date") : sort;
   if (sortKey === "model") {
-    out.sort(nameCmp);
+    out.sort(baseCmp);
   } else if (sortKey === "author") {
     out.sort(authorCmp);
   } else if (sortKey === "type") {
@@ -2413,14 +2548,11 @@ function libraryGroupKey(item, groupBy) {
   if (groupBy === "author") {
     return assetAuthor(item) || "Unknown author";
   }
-  if (groupBy === "model") {
-    return assetModelLabel(item) || "Unknown model";
+  if (groupBy === "model" || groupBy === "base") {
+    return assetBaseModelLabel(item) || "Unknown base";
   }
   if (groupBy === "type") {
     return assetTypeLabel(item);
-  }
-  if (groupBy === "base") {
-    return String(item?.baseModel || "").trim() || "Unknown base";
   }
   return "all";
 }
@@ -2465,7 +2597,7 @@ function libraryOptionLists(items, query = "") {
     const a = assetAuthor(item);
     if (a) authors.push(a);
     types.push(assetTypeLabel(item));
-    const m = assetModelLabel(item);
+    const m = assetBaseModelLabel(item);
     if (m) models.push(m);
     for (const t of assetTags(item)) tags.push(t);
   }
@@ -2540,26 +2672,32 @@ function LibraryFilterBar({
       />
       <MultiSelectDropdown
         label="Model"
-        ariaLabel="Filter by model"
+        ariaLabel="Filter by base model"
         options={models}
         selected={selectedModels}
         onChange={onModelsChange}
       />
-      <select aria-label="Sort by" value={sort} onChange={(e) => onSortChange(e.target.value)}>
+      <select
+        className="library-filter-select"
+        aria-label="Sort by"
+        value={sort}
+        onChange={(e) => onSortChange(e.target.value)}
+      >
         {LIBRARY_SORT_OPTIONS.map((opt) => (
           <option key={opt.id} value={opt.id}>
-            {opt.label}
+            Sort: {opt.label}
           </option>
         ))}
       </select>
       <select
+        className="library-filter-select"
         aria-label="Group by"
         value={groupBy}
         onChange={(e) => onGroupByChange(e.target.value)}
       >
         {LIBRARY_GROUP_OPTIONS.map((opt) => (
           <option key={opt.id} value={opt.id}>
-            {opt.label}
+            Group: {opt.label}
           </option>
         ))}
       </select>
@@ -3828,11 +3966,6 @@ export default function App() {
   const [workerStats, setWorkerStats] = useState(null);
   const [workerCtlBusy, setWorkerCtlBusy] = useState(false);
   const [civitaiQ, setCivitaiQ] = useState("");
-  const [civitaiSearchTypes, setCivitaiSearchTypes] = useState(() =>
-    CIVITAI_SEARCH_TYPES.split(","),
-  );
-  const [civitaiSearchSort, setCivitaiSearchSort] = useState("Most Downloaded");
-  const [civitaiSearchBase, setCivitaiSearchBase] = useState("");
   const [civitaiSearchLimit, setCivitaiSearchLimit] = useState(readCivitaiSearchLimit);
   const [civitaiSearchMore, setCivitaiSearchMore] = useState(false);
   const civitaiSearchSentinelRef = useRef(null);
@@ -4871,35 +5004,9 @@ export default function App() {
   const toggleFavorite = (item) => {
     setFavorites((prev) => {
       const exists = prev.some((f) => favoriteAssetsMatch(f, item));
-      const civitaiId = resolveCivitaiModelId(item);
-      const pageUrl = civitaiModelPageUrl(item);
       const next = exists
         ? prev.filter((f) => !favoriteAssetsMatch(f, item))
-        : dedupeFavoriteAssets([
-            {
-              id: civitaiId ?? item.id,
-              modelId: civitaiId ?? item.modelId ?? null,
-              versionId: item.versionId ?? null,
-              name: item.name,
-              modelType: item.modelType,
-              downloadUrl: item.downloadUrl,
-              thumbnailUrl: item.thumbnailUrl,
-              triggerWord: item.triggerWord || item.trainedWords?.[0],
-              baseModel: item.baseModel,
-              creator: assetAuthor(item) || item.creator || "",
-              nsfw: modelPageIsNsfw(item),
-              nsfwLevel: item.nsfwLevel,
-              civitaiUrl:
-                pageUrl ||
-                item.civitaiUrl ||
-                (civitaiId ? `https://civitai.com/models/${civitaiId}` : null),
-              trainedWords: item.trainedWords,
-              tags: assetTags(item),
-              stats: item.stats || null,
-              favoritedAt: new Date().toISOString(),
-            },
-            ...prev,
-          ]).slice(0, 200);
+        : dedupeFavoriteAssets([favoriteRecordFromItem(item), ...prev]).slice(0, 200);
       writeFavorites(next);
       void persistStudio({ favorites: next });
       return next;
@@ -5033,37 +5140,46 @@ export default function App() {
           );
         }
         rememberAgentAsset(merged, merged.versionId ?? versionId);
-        // Persist author / NSFW host onto matching favorites so group-by and .com/.red work.
+        // Backfill favorites metadata (author, tags, stats, dates, .com/.red URL).
         setFavorites((prev) => {
           let changed = false;
           const next = prev.map((f) => {
             if (!favoriteAssetsMatch(f, merged)) return f;
-            const creator = assetAuthor(merged) || f.creator || "";
-            const pageUrl = civitaiModelPageUrl(merged) || f.civitaiUrl || null;
-            const nsfw = modelPageIsNsfw(merged);
-            const tags = assetTags(merged);
-            if (
-              f.creator === creator &&
-              f.civitaiUrl === pageUrl &&
-              Boolean(f.nsfw) === Boolean(nsfw)
-            ) {
-              return f;
-            }
-            changed = true;
-            return {
-              ...f,
-              creator,
-              nsfw,
-              nsfwLevel: merged.nsfwLevel ?? f.nsfwLevel,
-              civitaiUrl: pageUrl,
-              tags: tags.length ? tags : f.tags,
-              stats: merged.stats || f.stats || null,
-            };
+            const mergedFav = mergeFavoriteFromLive(f, merged);
+            if (mergedFav !== f) changed = true;
+            return mergedFav;
           });
           if (!changed) return prev;
           writeFavorites(next);
           void persistStudio({ favorites: next });
           return next;
+        });
+        // Enrich matching installed rows with the same metadata for filters.
+        setInstalledAssets((prev) => {
+          let changed = false;
+          const pathKey = item.path || merged.path || null;
+          const next = prev.map((a) => {
+            const match =
+              (pathKey && a.path === pathKey) || favoriteAssetsMatch(a, merged);
+            if (!match) return a;
+            changed = true;
+            const tags = assetTags(merged);
+            return {
+              ...a,
+              creator: assetAuthor(merged) || a.creator || "",
+              nsfw: merged.nsfw ?? a.nsfw,
+              nsfwLevel: merged.nsfwLevel ?? a.nsfwLevel,
+              civitaiUrl: civitaiModelPageUrl(merged) || a.civitaiUrl || null,
+              tags: tags.length ? tags : a.tags,
+              trainedWords: merged.trainedWords?.length ? merged.trainedWords : a.trainedWords,
+              stats: assetStatsBlob(merged) || a.stats || null,
+              baseModel: merged.baseModel || a.baseModel || null,
+              publishedAt: merged.publishedAt || merged.createdAt || a.publishedAt || null,
+              modelType: merged.modelType || a.modelType || a.kind,
+              modelId: a.modelId ?? resolveCivitaiModelId(merged) ?? null,
+            };
+          });
+          return changed ? next : prev;
         });
         setCivitaiDetail({
           model: merged,
@@ -6250,6 +6366,17 @@ export default function App() {
                   thumbnailUrl: a.thumbnailUrl || thumb,
                   modelId: a.modelId ?? resolvedModelId,
                   imageUrls: a.imageUrls?.length ? a.imageUrls : model?.imageUrls,
+                  creator: a.creator || assetAuthor(model) || "",
+                  baseModel: a.baseModel || model?.baseModel || null,
+                  nsfw: a.nsfw ?? model?.nsfw,
+                  nsfwLevel: a.nsfwLevel ?? model?.nsfwLevel,
+                  civitaiUrl: a.civitaiUrl || civitaiModelPageUrl(model) || null,
+                  tags: assetTags(a).length ? a.tags : assetTags(model),
+                  trainedWords: a.trainedWords?.length ? a.trainedWords : model?.trainedWords,
+                  stats: a.stats || assetStatsBlob(model) || null,
+                  publishedAt:
+                    a.publishedAt || model?.publishedAt || model?.createdAt || null,
+                  modelType: a.modelType || model?.modelType || a.kind,
                 }
               : a;
           setInstalledAssets((prev) => {
@@ -7104,11 +7231,38 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- intentional: debounce key paste only
   }, [openrouterKey, civitaiKey]);
 
+  /** Map library sort → Civitai API sort (shared bar drives both local + API). */
+  const librarySortToCivitaiSort = (sort) => {
+    if (sort === "reviews") return "Highest Rated";
+    if (sort === "date") return "Newest";
+    return "Most Downloaded";
+  };
+
+  /** Type multi-select → Civitai `types=` (default: all supported). */
+  const civitaiApiTypesFromFilter = (types) => {
+    const mapped = [
+      ...new Set(
+        (Array.isArray(types) ? types : [])
+          .filter(Boolean)
+          .map((t) => {
+            const s = String(t).trim();
+            if (/^lycoris$/i.test(s)) return "LoCon";
+            if (/^ti$/i.test(s) || /^textual\s*inversion$/i.test(s)) return "TextualInversion";
+            return s;
+          })
+          .filter((t) =>
+            CIVITAI_SEARCH_TYPES.split(",").some((ok) => ok.toLowerCase() === t.toLowerCase()),
+          ),
+      ),
+    ];
+    return mapped.join(",") || CIVITAI_SEARCH_TYPES;
+  };
+
   const civitaiSearchKey = [
     civitaiQ.trim(),
-    [...civitaiSearchTypes].sort().join(","),
-    civitaiSearchSort,
-    civitaiSearchBase.trim(),
+    civitaiApiTypesFromFilter(searchTypesFilter),
+    librarySortToCivitaiSort(searchSortLocal),
+    [...searchModels].map((s) => String(s).trim()).filter(Boolean).sort().join(","),
     civitaiSearchLimit,
   ].join("|");
 
@@ -7117,17 +7271,16 @@ export default function App() {
     const immediate = Boolean(opts.immediate);
     const append = Boolean(opts.append);
     const cursor = opts.cursor || null;
-    // LyCORIS is not a Civitai API type (models are LoCon); map legacy chip selections.
+    // Shared Type / Model filters drive the Civitai API (legacy chips removed).
     const types =
-      [
-        ...new Set(
-          (Array.isArray(opts.types) ? opts.types : civitaiSearchTypes)
-            .filter(Boolean)
-            .map((t) => (String(t).toLowerCase() === "lycoris" ? "LoCon" : t)),
-        ),
-      ].join(",") || CIVITAI_SEARCH_TYPES;
-    const sort = opts.sort ?? civitaiSearchSort;
-    const baseModels = String(opts.baseModels ?? civitaiSearchBase).trim();
+      opts.types != null
+        ? civitaiApiTypesFromFilter(opts.types)
+        : civitaiApiTypesFromFilter(searchTypesFilter);
+    const sort = opts.sort ?? librarySortToCivitaiSort(searchSortLocal);
+    const baseModels = String(
+      opts.baseModels ??
+        (Array.isArray(searchModels) ? searchModels.filter(Boolean).join(",") : ""),
+    ).trim();
     const cap = Math.min(
       CIVITAI_SEARCH_LIMIT_MAX,
       Math.max(CIVITAI_SEARCH_LIMIT_MIN, Number(opts.limit ?? civitaiSearchLimit) || CIVITAI_SEARCH_LIMIT_DEFAULT),
@@ -7231,6 +7384,24 @@ export default function App() {
       }
     }
   };
+
+  // Backfill Favorites metadata whenever Search/detail cards match stored rows.
+  useEffect(() => {
+    if (!civitaiItems.length || !favorites.length) return;
+    let changed = false;
+    const next = favorites.map((f) => {
+      const live = civitaiItems.find((item) => favoriteAssetsMatch(f, item));
+      if (!live) return f;
+      const merged = mergeFavoriteFromLive(f, live);
+      if (merged !== f) changed = true;
+      return merged;
+    });
+    if (!changed) return;
+    writeFavorites(next);
+    setFavorites(next);
+    void persistStudio({ favorites: next });
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- intentional: merge when search hits arrive
+  }, [civitaiItems]);
 
   // Search-as-you-type on Agent → Search (debounced; AbortController cancels in-flight).
   useEffect(() => {
@@ -7586,7 +7757,11 @@ export default function App() {
     const pinnable = isPinnableAsset(item);
     const checkpoint = isCheckpointAsset(item);
     const typeLabel = item.modelType || item.kind || "LORA";
-    const downloads = formatStat(item.stats?.downloadCount);
+    const downloads = formatStat(item.stats?.downloadCount ?? item.downloadCount);
+    const reviews = formatStat(item.stats?.thumbsUpCount ?? item.thumbsUp);
+    const metricsLabel = [downloads && `↓${downloads}`, reviews && `★${reviews}`]
+      .filter(Boolean)
+      .join(" ");
     const thumbUrl = pickCivitaiThumb(item, favorites);
     const author = assetAuthor(item);
     const cardKey = item.path ? `path:${item.path}` : loraKey(item);
@@ -7689,7 +7864,7 @@ export default function App() {
               {typeLabel.slice(0, 4)}
             </div>
             <span className="lora-type-badge">{typeLabel}</span>
-            {downloads ? <span className="lora-stat-badge">{downloads}</span> : null}
+            {metricsLabel ? <span className="lora-stat-badge">{metricsLabel}</span> : null}
           </button>
           <div className="lora-card-body">
             <button type="button" className="lora-card-title" onClick={() => openCivitaiDetail(item)}>
@@ -7721,7 +7896,7 @@ export default function App() {
             </span>
           )}
           <span className="lora-type-badge">{typeLabel}</span>
-          {downloads ? <span className="lora-stat-badge">{downloads}</span> : null}
+          {metricsLabel ? <span className="lora-stat-badge">{metricsLabel}</span> : null}
         </button>
         <div className="agent-gallery-tile-actions">{actions}</div>
         <div className="lora-card-body">
@@ -10049,67 +10224,22 @@ export default function App() {
                     groupBy={searchGroupBy}
                     onGroupByChange={setSearchGroupBy}
                     trailing={
-                      <>
-                        <select
-                          aria-label="Civitai API sort"
-                          value={civitaiSearchSort}
-                          onChange={(e) => setCivitaiSearchSort(e.target.value)}
-                        >
-                          {CIVITAI_SEARCH_SORTS.map((opt) => (
-                            <option key={opt.id} value={opt.id}>
-                              {opt.label}
-                            </option>
-                          ))}
-                        </select>
-                        <input
-                          style={{ width: "6.5rem" }}
-                          value={civitaiSearchBase}
-                          onChange={(e) => setCivitaiSearchBase(e.target.value)}
-                          placeholder="Base model"
-                          title="Base model filter"
-                          aria-label="Base model"
-                        />
-                        <button
-                          type="button"
-                          className="primary icon-btn icon-btn-primary"
-                          disabled={busy}
-                          title="Search"
-                          aria-label="Search"
-                          onClick={() =>
-                            searchCivitai({ immediate: true, query: searchQueryLocal })
-                          }
-                        >
-                          <IconSearch />
-                        </button>
-                      </>
+                      <button
+                        type="button"
+                        className="primary icon-btn icon-btn-primary"
+                        disabled={busy}
+                        title="Search"
+                        aria-label="Search"
+                        onClick={() =>
+                          searchCivitai({ immediate: true, query: searchQueryLocal })
+                        }
+                      >
+                        <IconSearch />
+                      </button>
                     }
                   />
                 );
               })()}
-              <div className="row civitai-type-chips" role="group" aria-label="Model types">
-                {CIVITAI_SEARCH_TYPE_CHIPS.map((chip) => {
-                  const on = civitaiSearchTypes.includes(chip.id);
-                  return (
-                    <button
-                      key={chip.id}
-                      type="button"
-                      className={`civitai-type-chip${on ? " is-on" : ""}`}
-                      aria-pressed={on}
-                      onClick={() =>
-                        setCivitaiSearchTypes((prev) => {
-                          if (on) {
-                            const next = prev.filter((t) => t !== chip.id);
-                            return next.length ? next : [chip.id];
-                          }
-                          return [...prev, chip.id];
-                        })
-                      }
-                    >
-                      {chip.label}
-                    </button>
-                  );
-                })}
-              </div>
               {(() => {
                 // API already matched searchQueryLocal — only apply multi-selects + sort locally.
                 const list = filterSortLibraryItems(civitaiItems, {
@@ -10339,25 +10469,39 @@ export default function App() {
                     const enriched = installedAssets.map((asset) => {
                       const fav = favorites.find((f) => favoriteAssetsMatch(f, asset));
                       const downloads = assetDownloadCount(asset) ?? assetDownloadCount(fav);
+                      const reviews = assetReviewCount(asset) ?? assetReviewCount(fav);
+                      const tags = assetTags(asset).length
+                        ? assetTags(asset)
+                        : assetTags(fav || {});
                       return {
                         ...asset,
                         creator: asset.creator || fav?.creator || "",
                         nsfw: asset.nsfw ?? fav?.nsfw,
                         nsfwLevel: asset.nsfwLevel ?? fav?.nsfwLevel,
                         civitaiUrl: asset.civitaiUrl || fav?.civitaiUrl || null,
-                        tags: asset.tags?.length ? asset.tags : fav?.tags || assetTags(fav || {}),
+                        tags,
                         trainedWords:
                           asset.trainedWords?.length
                             ? asset.trainedWords
                             : fav?.trainedWords || undefined,
-                        stats:
-                          downloads != null
-                            ? { ...(asset.stats || {}), downloadCount: downloads }
-                            : asset.stats || fav?.stats || null,
+                        baseModel: asset.baseModel || fav?.baseModel || null,
+                        stats: {
+                          ...(fav?.stats || {}),
+                          ...(asset.stats || {}),
+                          ...(downloads != null ? { downloadCount: downloads } : {}),
+                          ...(reviews != null ? { thumbsUpCount: reviews } : {}),
+                        },
+                        publishedAt:
+                          asset.publishedAt ||
+                          asset.createdAt ||
+                          fav?.publishedAt ||
+                          fav?.createdAt ||
+                          null,
+                        favoritedAt: fav?.favoritedAt || null,
                         installedAt: asset.installedAt ?? asset.installed_at ?? null,
                         modelType: asset.modelType || asset.kind || "Asset",
-                        modelId: asset.modelId ?? null,
-                        versionId: asset.versionId ?? null,
+                        modelId: asset.modelId ?? fav?.modelId ?? null,
+                        versionId: asset.versionId ?? fav?.versionId ?? null,
                         name: asset.name || asset.id,
                         thumbnailUrl: pickCivitaiThumb(
                           { ...asset, thumbnailUrl: asset.thumbnailUrl },
