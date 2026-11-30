@@ -5865,6 +5865,7 @@ async fn run_generate(state: &AppState, mut req: GenerateRequest) -> ApiResult<s
             base_model: batch.base_model.clone(),
             quantity: Some(prepared.quantity),
             gen_source: Some(prepared.source.clone()),
+            owner: crate::users::current_username(),
         };
         let saved = state
             .gallery
@@ -6131,14 +6132,32 @@ async fn mp4_to_gif(mp4: &[u8]) -> Result<Vec<u8>, String> {
     result
 }
 
-pub async fn gallery_list(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
+fn gallery_visible_to(meta: &ArtifactMeta, user: &crate::users::AuthUser) -> bool {
+    if user.is_admin() {
+        return true;
+    }
+    match meta.owner.as_deref() {
+        None | Some("") => true, // legacy shared artifacts
+        Some(owner) => owner.eq_ignore_ascii_case(&user.username),
+    }
+}
+
+pub async fn gallery_list(
+    State(state): State<AppState>,
+    axum::Extension(user): axum::Extension<crate::users::AuthUser>,
+) -> ApiResult<Json<serde_json::Value>> {
     let items = state.gallery.list().await.map_err(ApiError::from)?;
-    let items: Vec<Value> = items.iter().map(with_gallery_url).collect();
+    let items: Vec<Value> = items
+        .iter()
+        .filter(|m| gallery_visible_to(m, &user))
+        .map(with_gallery_url)
+        .collect();
     Ok(Json(json!({ "items": items })))
 }
 
 pub async fn gallery_get(
     State(state): State<AppState>,
+    axum::Extension(user): axum::Extension<crate::users::AuthUser>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let meta = state
@@ -6147,13 +6166,22 @@ pub async fn gallery_get(
         .await
         .map_err(ApiError::from)?
         .ok_or(ApiError::NotFound)?;
+    if !gallery_visible_to(&meta, &user) {
+        return Err(ApiError::NotFound);
+    }
     Ok(Json(with_gallery_url(&meta)))
 }
 
 pub async fn gallery_delete(
     State(state): State<AppState>,
+    axum::Extension(user): axum::Extension<crate::users::AuthUser>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    if let Some(meta) = state.gallery.get(&id).await.map_err(ApiError::from)? {
+        if !gallery_visible_to(&meta, &user) {
+            return Err(ApiError::NotFound);
+        }
+    }
     let removed = state.gallery.delete(&id).await.map_err(ApiError::from)?;
     if !removed {
         return Err(ApiError::NotFound);
@@ -7097,15 +7125,17 @@ pub struct AuthLoginRequest {
 pub struct AuthLoginResponse {
     pub token: String,
     pub username: String,
+    pub display_name: String,
+    pub role: String,
     pub note: String,
 }
 
-/// Exchange admin username/password for a browser session token.
+/// Exchange admin username/password for a per-user session token (not the machine API token).
 pub async fn auth_login(
     State(state): State<AppState>,
     Json(req): Json<AuthLoginRequest>,
 ) -> ApiResult<Json<AuthLoginResponse>> {
-    let (admin_user, admin_password, mut token) = {
+    let (admin_user, admin_password) = {
         let cfg = state.config.read().await;
         (
             if cfg.admin_user.trim().is_empty() {
@@ -7114,7 +7144,6 @@ pub async fn auth_login(
                 cfg.admin_user.trim().to_string()
             },
             cfg.admin_password.trim().to_string(),
-            cfg.api_token.trim().to_string(),
         )
     };
     if admin_password.is_empty() {
@@ -7129,25 +7158,40 @@ pub async fn auth_login(
             "Invalid username or password".into(),
         ));
     }
-    if token.is_empty() {
-        // No machine bearer yet — mint one so the UI can stay on Bearer after login.
-        token = generate_api_token();
-        {
-            let mut cfg = state.config.write().await;
-            cfg.api_token = token.clone();
+    // Ensure machine token exists for MCP/workers; browser gets a session token.
+    {
+        let needs_machine = state.config.read().await.api_token.trim().is_empty();
+        if needs_machine {
+            let machine = generate_api_token();
+            {
+                let mut cfg = state.config.write().await;
+                cfg.api_token = machine.clone();
+            }
+            let _ = state.persist_secrets().await;
+            let _ = crate::k8s_secret::try_sync_api_token_secret(&machine).await;
         }
-        let _ = state.persist_secrets().await;
-        let _ = crate::k8s_secret::try_sync_api_token_secret(&token).await;
     }
+    let user = state
+        .users
+        .upsert_user(&admin_user, Some(crate::users::ROLE_ADMIN), Some(&admin_user))
+        .await
+        .map_err(|e| ApiError::Msg(e.to_string()))?;
+    let token = state
+        .users
+        .mint_session(&user)
+        .await
+        .map_err(|e| ApiError::Msg(e.to_string()))?;
     Ok(Json(AuthLoginResponse {
         token,
-        username: admin_user,
+        username: user.username.clone(),
+        display_name: user.display_name.clone(),
+        role: user.role.clone(),
         note: "Signed in.".into(),
     }))
 }
 
 /// Authentik ForwardAuth callback: Traefik injects `X-authentik-username` after SSO.
-/// Returns a tiny HTML bootstrap that stores the studio bearer and returns to `/`.
+/// Returns a tiny HTML bootstrap that stores the session bearer and returns to `/`.
 pub async fn auth_sso(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -7172,23 +7216,35 @@ pub async fn auth_sso(
         .unwrap_or(username.as_str())
         .to_string();
 
-    let mut token = {
-        let cfg = state.config.read().await;
-        cfg.api_token.trim().to_string()
-    };
-    if token.is_empty() {
-        token = generate_api_token();
-        {
-            let mut cfg = state.config.write().await;
-            cfg.api_token = token.clone();
+    // Keep a machine token for MCP/workers; browser gets a per-user session.
+    {
+        let needs_machine = state.config.read().await.api_token.trim().is_empty();
+        if needs_machine {
+            let machine = generate_api_token();
+            {
+                let mut cfg = state.config.write().await;
+                cfg.api_token = machine.clone();
+            }
+            let _ = state.persist_secrets().await;
+            let _ = crate::k8s_secret::try_sync_api_token_secret(&machine).await;
         }
-        let _ = state.persist_secrets().await;
-        let _ = crate::k8s_secret::try_sync_api_token_secret(&token).await;
     }
 
+    let user = state
+        .users
+        .upsert_user(&username, None, Some(&display))
+        .await
+        .map_err(|e| ApiError::Msg(e.to_string()))?;
+    let token = state
+        .users
+        .mint_session(&user)
+        .await
+        .map_err(|e| ApiError::Msg(e.to_string()))?;
+
     let token_json = serde_json::to_string(&token).unwrap_or_else(|_| "\"\"".into());
-    let user_json = serde_json::to_string(&username).unwrap_or_else(|_| "\"\"".into());
-    let name_json = serde_json::to_string(&display).unwrap_or_else(|_| "\"\"".into());
+    let user_json = serde_json::to_string(&user.username).unwrap_or_else(|_| "\"\"".into());
+    let name_json = serde_json::to_string(&user.display_name).unwrap_or_else(|_| "\"\"".into());
+    let role_json = serde_json::to_string(&user.role).unwrap_or_else(|_| "\"\"".into());
     let html = format!(
         r#"<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"/><title>Freya SSO</title></head>
@@ -7199,6 +7255,8 @@ try {{
   localStorage.setItem("freya.apiToken", {token_json});
   localStorage.setItem("freya.username", {user_json});
   localStorage.setItem("freya.displayName", {name_json});
+  localStorage.setItem("freya.role", {role_json});
+  localStorage.setItem("freya.authMethod", "sso");
 }} catch (e) {{}}
 location.replace("/");
 </script>
@@ -7211,6 +7269,153 @@ location.replace("/");
         .header(header::CACHE_CONTROL, "no-store")
         .body(Body::from(html))
         .map_err(|e| ApiError::Unavailable(format!("SSO response build failed: {e}")))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthMeResponse {
+    pub username: String,
+    pub display_name: String,
+    pub role: String,
+    pub is_admin: bool,
+    pub user_auth_enabled: bool,
+}
+
+pub async fn auth_me(
+    State(state): State<AppState>,
+    axum::Extension(user): axum::Extension<crate::users::AuthUser>,
+) -> Json<AuthMeResponse> {
+    let user_auth_enabled = state.config.read().await.auth_required();
+    Json(AuthMeResponse {
+        username: user.username.clone(),
+        display_name: user.display_name.clone(),
+        role: user.role.clone(),
+        is_admin: user.is_admin(),
+        user_auth_enabled,
+    })
+}
+
+pub async fn auth_logout(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Json<Value> {
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if let Some(tok) = auth.strip_prefix("Bearer ") {
+        let _ = state.users.revoke_session(tok.trim()).await;
+    }
+    Json(json!({ "ok": true }))
+}
+
+pub async fn workspace_get(
+    State(state): State<AppState>,
+    axum::Extension(user): axum::Extension<crate::users::AuthUser>,
+) -> Json<crate::users::UserWorkspace> {
+    Json(state.users.load_workspace(&user.username).await)
+}
+
+pub async fn workspace_put(
+    State(state): State<AppState>,
+    axum::Extension(user): axum::Extension<crate::users::AuthUser>,
+    Json(ws): Json<crate::users::UserWorkspace>,
+) -> ApiResult<Json<Value>> {
+    state
+        .users
+        .save_workspace(&user.username, &ws)
+        .await
+        .map_err(|e| ApiError::Msg(e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "persisted": true })))
+}
+
+fn require_admin(user: &crate::users::AuthUser) -> ApiResult<()> {
+    if user.is_admin() {
+        Ok(())
+    } else {
+        Err(ApiError::Unauthorized(
+            "Admin role required".into(),
+        ))
+    }
+}
+
+pub async fn admin_users_list(
+    State(state): State<AppState>,
+    axum::Extension(user): axum::Extension<crate::users::AuthUser>,
+) -> ApiResult<Json<Value>> {
+    require_admin(&user)?;
+    let users = state.users.list_users().await;
+    Ok(Json(json!({ "users": users })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminUserUpsert {
+    pub username: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+pub async fn admin_users_upsert(
+    State(state): State<AppState>,
+    axum::Extension(user): axum::Extension<crate::users::AuthUser>,
+    Json(body): Json<AdminUserUpsert>,
+) -> ApiResult<Json<crate::users::UserRecord>> {
+    require_admin(&user)?;
+    let rec = state
+        .users
+        .upsert_user(
+            &body.username,
+            body.role.as_deref(),
+            body.display_name.as_deref(),
+        )
+        .await
+        .map_err(|e| ApiError::Msg(e.to_string()))?;
+    Ok(Json(rec))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminUserPatch {
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+pub async fn admin_users_patch(
+    State(state): State<AppState>,
+    axum::Extension(user): axum::Extension<crate::users::AuthUser>,
+    Path(username): Path<String>,
+    Json(body): Json<AdminUserPatch>,
+) -> ApiResult<Json<crate::users::UserRecord>> {
+    require_admin(&user)?;
+    let rec = state
+        .users
+        .upsert_user(
+            &username,
+            body.role.as_deref(),
+            body.display_name.as_deref(),
+        )
+        .await
+        .map_err(|e| ApiError::Msg(e.to_string()))?;
+    Ok(Json(rec))
+}
+
+pub async fn admin_users_delete(
+    State(state): State<AppState>,
+    axum::Extension(user): axum::Extension<crate::users::AuthUser>,
+    Path(username): Path<String>,
+) -> ApiResult<Json<Value>> {
+    require_admin(&user)?;
+    let removed = state
+        .users
+        .delete_user(&username)
+        .await
+        .map_err(|e| ApiError::Msg(e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "removed": removed })))
 }
 
 fn const_eq_str(a: &str, b: &str) -> bool {
@@ -7538,8 +7743,10 @@ pub struct SettingsUpdate {
 
 pub async fn settings_put(
     State(state): State<AppState>,
+    axum::Extension(user): axum::Extension<crate::users::AuthUser>,
     Json(upd): Json<SettingsUpdate>,
 ) -> ApiResult<Json<SettingsPutResponse>> {
+    require_admin(&user)?;
     let models_changed =
         upd.chat_model.is_some() || upd.image_model.is_some() || upd.router_model.is_some();
     let prefs_changed =

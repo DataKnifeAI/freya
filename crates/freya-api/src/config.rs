@@ -62,6 +62,10 @@ pub struct Config {
     )]
     pub secrets_file: PathBuf,
 
+    /// Multi-user directory (`users.json`, sessions, per-user workspaces). Empty = beside secrets.
+    #[arg(long, env = "FREYA_USERS_DIR", default_value = "")]
+    pub users_dir: String,
+
     /// Optional bearer token for `/v1/*` routes. Empty = open (local/dev only).
     #[arg(long, env = "FREYA_API_TOKEN", default_value = "")]
     pub api_token: String,

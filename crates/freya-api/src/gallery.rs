@@ -88,6 +88,9 @@ pub struct ArtifactMeta {
     /// `civitai` | `family` | `user` | `agent` | `last`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gen_source: Option<String>,
+    /// Studio username that produced this artifact (multi-user). Empty/legacy = shared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 #[derive(Clone)]
