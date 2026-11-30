@@ -935,6 +935,40 @@ fn civitai_model_page(id: i64, version_id: Option<i64>, nsfw: bool) -> String {
     }
 }
 
+/// Soft (2) stays on .com; Mature/X (level ≥ 4) or explicit `nsfw` → .red.
+fn model_page_is_nsfw(nsfw_flag: bool, nsfw_level: Option<i64>) -> bool {
+    nsfw_flag || nsfw_level.is_some_and(|n| n >= 4)
+}
+
+fn parse_model_tags(item: &Value) -> Option<Vec<String>> {
+    let arr = item.get("tags")?.as_array()?;
+    let mut out = Vec::new();
+    for t in arr {
+        let name = t
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                t.get("name")
+                    .and_then(|n| n.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+            });
+        if let Some(n) = name {
+            if !out.iter().any(|e: &String| e.eq_ignore_ascii_case(&n)) {
+                out.push(n);
+            }
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 fn with_version_query(url: &str, version_id: i64) -> String {
     let base = url.split('?').next().unwrap_or(url);
     if version_id > 0 {
@@ -944,12 +978,12 @@ fn with_version_query(url: &str, version_id: i64) -> String {
     }
 }
 
+/// Hide-NSFW / recommended-resource filter: Soft (level > 1) still counts as NSFW.
+/// Page host uses `model_page_is_nsfw` (Mature+ only) — keep these separate.
 fn value_is_nsfw(v: &Value) -> bool {
-    v.get("nsfw").and_then(|x| x.as_bool()).unwrap_or(false)
-        || v.get("nsfwLevel")
-            .and_then(|x| x.as_i64())
-            .map(|n| n > 1)
-            .unwrap_or(false)
+    let flag = v.get("nsfw").and_then(|x| x.as_bool()).unwrap_or(false);
+    let level = v.get("nsfwLevel").and_then(|x| x.as_i64());
+    flag || level.is_some_and(|n| n > 1)
 }
 
 /// Map Civitai `recommendedResources` (nested `model.getById` shape, or a flat
@@ -1213,9 +1247,18 @@ fn parse_model_card(item: &Value, detailed: bool) -> CivitaiModelCard {
     };
 
     let nsfw_level = item.get("nsfwLevel").and_then(|x| x.as_i64());
-    let nsfw = item.get("nsfw").and_then(|x| x.as_bool()).unwrap_or(false)
-        || nsfw_level.map(|n| n > 1).unwrap_or(false)
-        || crate::prefs::looks_nsfw_label(&name);
+    let nsfw_flag = item.get("nsfw").and_then(|x| x.as_bool()).unwrap_or(false);
+    // Page host uses Mature+ / explicit flag. Name heuristic still marks the card NSFW for
+    // Freya's local "hide NSFW" filter, but Soft (level 2–3) pages stay on civitai.com.
+    let nsfw_for_filter =
+        nsfw_flag || nsfw_level.is_some_and(|n| n > 1) || crate::prefs::looks_nsfw_label(&name);
+    let nsfw_for_page = model_page_is_nsfw(nsfw_flag, nsfw_level);
+    let tags = parse_model_tags(item);
+    let published_at = item
+        .get("publishedAt")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| model_versions.first().and_then(|v| v.created_at.clone()));
 
     CivitaiModelCard {
         id,
@@ -1241,13 +1284,15 @@ fn parse_model_card(item: &Value, detailed: bool) -> CivitaiModelCard {
         download_count,
         thumbs_up,
         stats,
+        tags,
+        published_at,
         image_urls: if image_urls.is_empty() {
             None
         } else {
             Some(image_urls)
         },
-        civitai_url: Some(civitai_model_page(id, version_id, nsfw)),
-        nsfw,
+        civitai_url: Some(civitai_model_page(id, version_id, nsfw_for_page)),
+        nsfw: nsfw_for_filter,
         nsfw_level,
         model_versions,
     }
@@ -1281,6 +1326,9 @@ fn parse_model_detail(item: &Value) -> CivitaiModelDetail {
         creator: card.creator,
         download_count: card.download_count,
         thumbs_up: card.thumbs_up,
+        stats: card.stats.clone(),
+        tags: card.tags.clone(),
+        published_at: card.published_at.clone(),
         image_urls: card.image_urls,
         civitai_url: card.civitai_url,
         nsfw: card.nsfw,
@@ -2284,9 +2332,11 @@ fn models_search_url(params: &ModelsSearchParams<'_>) -> String {
         url.push_str(&urlencoding_lite(period));
     }
     if let Some(base) = params.base_models.map(str::trim).filter(|s| !s.is_empty()) {
-        // Civitai accepts repeated baseModels=; send one family string like related_checkpoints.
-        url.push_str("&baseModels=");
-        url.push_str(&urlencoding_lite(base));
+        // Civitai accepts repeated baseModels=; split comma-joined Freya query values.
+        for part in base.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            url.push_str("&baseModels=");
+            url.push_str(&urlencoding_lite(part));
+        }
     }
     if let Some(cursor) = clean_image_cursor(params.cursor) {
         url.push_str("&cursor=");
@@ -2488,6 +2538,20 @@ mod tests {
         assert!(filtered.contains("cursor=abc%7C123"));
         assert!(filtered.contains("types=LORA"));
         assert!(filtered.contains("types=LoCon"));
+        let multi_base = models_search_url(&ModelsSearchParams {
+            query: "character",
+            limit: 20,
+            types: &["LORA"],
+            nsfw: false,
+            sort: None,
+            period: None,
+            base_models: Some("Illustrious,SDXL 1.0,Pony"),
+            cursor: None,
+        });
+        assert!(multi_base.contains("baseModels=Illustrious"));
+        assert!(multi_base.contains("baseModels=SDXL%201.0"));
+        assert!(multi_base.contains("baseModels=Pony"));
+        assert!(!multi_base.contains("baseModels=Illustrious,SDXL"));
         // LyCORIS is not a Civitai API enum value — map to LoCon and dedupe.
         let lyco = models_search_url(&ModelsSearchParams {
             query: "Umamusum",
@@ -2635,13 +2699,14 @@ mod tests {
     }
 
     #[test]
-    fn nsfw_level_uses_civitai_red_and_keeps_recommended_checkpoint() {
+    fn soft_nsfw_level_stays_on_com_and_keeps_recommended_checkpoint() {
         let item = json!({
             "id": 1319790,
             "name": "Frankie Foster",
             "type": "LORA",
             "nsfw": false,
             "nsfwLevel": 3,
+            "tags": [{"name": "character"}, {"name": "adventure time"}],
             "modelVersions": [{
                 "id": 1490040,
                 "name": "-Illustrious XL-",
@@ -2661,12 +2726,17 @@ mod tests {
             }]
         });
         let detail = parse_model_detail(&item);
+        // Soft (level 3) stays on .com — do not force .red.
         assert_eq!(
             detail.civitai_url.as_deref(),
-            Some("https://civitai.red/models/1319790?modelVersionId=1490040")
+            Some("https://civitai.com/models/1319790?modelVersionId=1490040")
         );
-        assert!(detail.nsfw);
+        assert!(detail.nsfw); // still flagged for Freya hide-NSFW filter
         assert_eq!(detail.nsfw_level, Some(3));
+        assert_eq!(
+            detail.tags.as_deref(),
+            Some(["character".to_string(), "adventure time".to_string()].as_slice())
+        );
         assert_eq!(detail.recommended_resources.len(), 1);
         let rec = &detail.recommended_resources[0];
         assert_eq!(rec.id, 827184);
@@ -2680,6 +2750,52 @@ mod tests {
             filter_recommended(&detail.recommended_resources, true).len(),
             1
         );
+    }
+
+    #[test]
+    fn mature_nsfw_level_uses_civitai_red() {
+        let item = json!({
+            "id": 1471666,
+            "name": "Commission Betty Grof Adventure Time",
+            "type": "LORA",
+            "nsfw": false,
+            "nsfwLevel": 4,
+            "modelVersions": [{
+                "id": 2170362,
+                "name": "Illustrious",
+                "baseModel": "Illustrious",
+                "files": []
+            }]
+        });
+        let detail = parse_model_detail(&item);
+        assert_eq!(
+            detail.civitai_url.as_deref(),
+            Some("https://civitai.red/models/1471666?modelVersionId=2170362")
+        );
+        assert!(detail.nsfw);
+    }
+
+    #[test]
+    fn sfw_model_stays_on_civitai_com() {
+        let item = json!({
+            "id": 1471666,
+            "name": "Commission Betty Grof Adventure Time Illustrious",
+            "type": "LORA",
+            "nsfw": false,
+            "nsfwLevel": 1,
+            "modelVersions": [{
+                "id": 2170362,
+                "name": "Illustrious",
+                "baseModel": "Illustrious",
+                "files": []
+            }]
+        });
+        let detail = parse_model_detail(&item);
+        assert_eq!(
+            detail.civitai_url.as_deref(),
+            Some("https://civitai.com/models/1471666?modelVersionId=2170362")
+        );
+        assert!(!detail.nsfw);
     }
 
     #[test]
@@ -3194,6 +3310,11 @@ pub struct CivitaiModelCard {
     pub thumbs_up: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stats: Option<CivitaiStats>,
+    /// Civitai model tags (names); UI splits these into individual filter words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_urls: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3201,7 +3322,7 @@ pub struct CivitaiModelCard {
     /// From Civitai `nsfw` / nsfwLevel — used when Freya NSFW filter is off.
     #[serde(default)]
     pub nsfw: bool,
-    /// Civitai `nsfwLevel` (1 = SFW). Levels above 1 open on civitai.red.
+    /// Civitai `nsfwLevel` (1 = SFW, 2 = Soft). Mature+ (level ≥ 4) opens on civitai.red.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nsfw_level: Option<i64>,
     /// All versions + file variants (present on search when Civitai returns them; always on detail).
@@ -3255,10 +3376,16 @@ pub struct CivitaiModelDetail {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thumbs_up: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub stats: Option<CivitaiStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub image_urls: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub civitai_url: Option<String>,
-    /// From Civitai `nsfw` / nsfwLevel (also a name heuristic). Drives the civitai.red link.
+    /// From Civitai `nsfw` / nsfwLevel (also a name heuristic). Soft stays on .com; Mature+ → .red.
     #[serde(default)]
     pub nsfw: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
