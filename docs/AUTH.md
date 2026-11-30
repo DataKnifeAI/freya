@@ -33,4 +33,6 @@ BYO: set `generateAdminSecrets: false` and `adminCredentialsSecretRef.name`, plu
 - **Stoat** (`stoat.dataknife.net`) is self-hosted chat (stoat-operator). Its **admin panel** already uses Authentik OIDC (`authentikId` / `authentikSecret` / `authentikIssuer` Secret) — not Traefik forward-auth on the chat UI itself.
 - **Next Freya SSO step** (not implemented here): Authentik OAuth2/OIDC app for `freya.dataknife.net`, CRD fields `spec.oidc.secretRef` + issuer/client, API routes `/v1/auth/oidc/start|callback`, UI “Sign in with Authentik”. Keep admin password + machine bearer as fallback (same split as Stoat admin SSO vs game-operator basic).
 
+**Proxy SSO (lab today):** Traefik ForwardAuth on the Freya UI host. The topbar shows a **stub** username (`User`) and a **Logout** control that clears the studio bearer and redirects to `/outpost.goauthentik.io/sign_out`. Replace the stub when `GET /v1/auth/me` (or OIDC) can surface `X-authentik-username` / preferred username.
+
 Do not invent a Freya-only IdP flow; follow Stoat-admin’s Authentik OIDC provider pattern when SSO lands.
