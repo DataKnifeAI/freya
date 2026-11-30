@@ -1,9 +1,30 @@
-FROM rust:1.88-bookworm AS builder
+# syntax=docker/dockerfile:1.7
+#
+# Shared builder compiles all Freya binaries once. Final stages only copy one
+# binary. With BuildKit registry cache (GitLab CI), packaging targets after the
+# first rebuild are near-instant because the builder layer is reused.
+
+FROM rust:1.88-bookworm AS chef
 WORKDIR /src
+RUN cargo install cargo-chef --locked --version 0.1.72
+
+FROM chef AS planner
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
 COPY packs ./packs
-RUN cargo build --release -p freya-operator -p freya-api -p freya-worker -p freya-mcp
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS builder
+COPY --from=planner /src/recipe.json recipe.json
+RUN cargo chef cook --release --recipe-path recipe.json
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY crates ./crates
+COPY packs ./packs
+RUN cargo build --release \
+      -p freya-operator \
+      -p freya-api \
+      -p freya-worker \
+      -p freya-mcp
 
 FROM gcr.io/distroless/cc-debian12:nonroot AS operator
 COPY --from=builder /src/target/release/freya-operator /usr/local/bin/freya-operator
