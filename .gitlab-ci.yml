@@ -108,7 +108,11 @@ publish-rust:
         chmod 700 "$XDG_RUNTIME_DIR" || true
         SOCK="${XDG_RUNTIME_DIR}/freya-buildkit.sock"
         rm -f "$SOCK"
-        rootlesskit buildkitd --addr "unix://${SOCK}" >/tmp/buildkitd.log 2>&1 &
+        # --oci-worker-no-process-sandbox: required for nested rootlesskit inside
+        # the already-rootless GitLab kubernetes executor (avoids frontend /proc mount EPERM).
+        rootlesskit buildkitd \
+          --oci-worker-no-process-sandbox \
+          --addr "unix://${SOCK}" >/tmp/buildkitd.log 2>&1 &
         BK_PID=$!
         cleanup() { kill "$BK_PID" 2>/dev/null || true; }
         trap cleanup EXIT
