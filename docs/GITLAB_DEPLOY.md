@@ -16,7 +16,25 @@ Create/update under [Group CI/CD variables](https://gitlab.com/groups/dk-raas/dk
 
 1. **docker** — Build/push `freya-operator`, `freya-api`, `freya-web`, `freya-diffusion-worker`, `freya-mcp` to Harbor (`:latest`, `:$CI_COMMIT_SHORT_SHA`, and `:$CI_COMMIT_TAG` when tagged).
 2. **release** (main only) — Creates semver tag `v0.1.$CI_PIPELINE_IID` (schematic-style; not `scroll-*`).
-3. **deploy** (semver tags only) — Reads `FACELESS_CONFIG`, loads kubeconfig from `kubeconfig_var`, applies CRDs + `config/default`, sets operator image to the version tag, annotates `freya.dataknife.ai/version`.
+3. **deploy** (semver tags only) — Reads `FACELESS_CONFIG`, loads kubeconfig from `kubeconfig_var`, applies CRDs + `config/default`, then updates **all** release-tagged components to `$CI_COMMIT_TAG`:
+   - **Operator** — `set image` + rollout in `namespace` (default `freya-system`)
+   - **FreyaStudio** — patch `apiImage` / `uiImage` / `mcpImage`; wait for `{studio}-api` / `{studio}-ui` / `{studio}-mcp`
+   - **FreyaDiffusionWorker** — patch `spec.image`; wait for in-cluster Deployment if `placement: incluster`; for `external`, CR desired tag is updated and the GPU host still runs `./scripts/update-local-worker.sh --from-cr <name>`
+
+### Component targeting (`FACELESS_CONFIG`)
+
+| Key | Default | Purpose |
+|-----|---------|---------|
+| `namespace` | `freya-system` | Operator Deployment |
+| `studio_namespace` | `freya` | FreyaStudio + FreyaDiffusionWorker namespace (samples) |
+| `studio_name` | `freya` | FreyaStudio CR name |
+| `worker_name` | `freya-gpu` | FreyaDiffusionWorker CR name |
+
+Missing CRs are skipped with a log line (operator deploy still proceeds).
+
+## Channel / update-checker (TODO, not implemented)
+
+See Project note (and this heading as the in-repo pointer): research an active checker that notifies users to update using channel tags `stable` / `latest` / `experimental`, including a possible future **split of component repos** (UI / API / MCP / …). Current CI pins explicit semver on CRs; channel promotion and multi-repo channels are later work.
 
 ## Legacy
 
