@@ -1537,7 +1537,8 @@ function civitaiNsfwLevelNumber(level) {
 }
 
 /**
- * Model page host: Soft (2) stays on .com; Mature/X (level ≥ 4) or explicit nsfw → .red.
+ * Page host only: Soft (2–3) stays on .com; Mature/X (level ≥ 4) → .red.
+ * Do not use card `nsfw` (hide-NSFW filter flag — true for Soft too).
  * A saved civitaiUrl host always wins over heuristics.
  */
 function modelPageIsNsfw(item, version) {
@@ -1553,7 +1554,6 @@ function modelPageIsNsfw(item, version) {
       /* fall through */
     }
   }
-  if (item?.nsfw === true || version?.nsfw === true) return true;
   return [item?.nsfwLevel, version?.nsfwLevel].some((level) => {
     const n = civitaiNsfwLevelNumber(level);
     return n != null && n >= 4;
@@ -7277,10 +7277,18 @@ export default function App() {
         ? civitaiApiTypesFromFilter(opts.types)
         : civitaiApiTypesFromFilter(searchTypesFilter);
     const sort = opts.sort ?? librarySortToCivitaiSort(searchSortLocal);
-    const baseModels = String(
-      opts.baseModels ??
-        (Array.isArray(searchModels) ? searchModels.filter(Boolean).join(",") : ""),
-    ).trim();
+    // Prefer an explicit list; never join into one invalid Civitai enum token.
+    const baseModelList = (
+      Array.isArray(opts.baseModels)
+        ? opts.baseModels
+        : typeof opts.baseModels === "string" && opts.baseModels.trim()
+          ? opts.baseModels.split(",")
+          : Array.isArray(searchModels)
+            ? searchModels
+            : []
+    )
+      .map((s) => String(s || "").trim())
+      .filter(Boolean);
     const cap = Math.min(
       CIVITAI_SEARCH_LIMIT_MAX,
       Math.max(CIVITAI_SEARCH_LIMIT_MIN, Number(opts.limit ?? civitaiSearchLimit) || CIVITAI_SEARCH_LIMIT_DEFAULT),
@@ -7338,7 +7346,8 @@ export default function App() {
       params.set("limit", String(pageLimit));
       params.set("types", types);
       if (sort) params.set("sort", sort);
-      if (baseModels) params.set("baseModels", baseModels);
+      // Freya API accepts comma-joined; it splits into repeated upstream baseModels=.
+      if (baseModelList.length) params.set("baseModels", baseModelList.join(","));
       if (cursor) params.set("cursor", cursor);
       const data = await api(`/v1/civitai/search?${params}`, { signal: ac.signal });
       if (ac.signal.aborted || civitaiAbortRef.current !== ac) return;
@@ -7386,20 +7395,24 @@ export default function App() {
   };
 
   // Backfill Favorites metadata whenever Search/detail cards match stored rows.
+  // Functional updater so a concurrent favorite toggle cannot be overwritten.
   useEffect(() => {
-    if (!civitaiItems.length || !favorites.length) return;
-    let changed = false;
-    const next = favorites.map((f) => {
-      const live = civitaiItems.find((item) => favoriteAssetsMatch(f, item));
-      if (!live) return f;
-      const merged = mergeFavoriteFromLive(f, live);
-      if (merged !== f) changed = true;
-      return merged;
+    if (!civitaiItems.length) return;
+    setFavorites((prev) => {
+      if (!prev.length) return prev;
+      let changed = false;
+      const next = prev.map((f) => {
+        const live = civitaiItems.find((item) => favoriteAssetsMatch(f, item));
+        if (!live) return f;
+        const merged = mergeFavoriteFromLive(f, live);
+        if (merged !== f) changed = true;
+        return merged;
+      });
+      if (!changed) return prev;
+      writeFavorites(next);
+      void persistStudio({ favorites: next });
+      return next;
     });
-    if (!changed) return;
-    writeFavorites(next);
-    setFavorites(next);
-    void persistStudio({ favorites: next });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- intentional: merge when search hits arrive
   }, [civitaiItems]);
 

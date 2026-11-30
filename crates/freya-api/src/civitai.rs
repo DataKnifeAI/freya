@@ -978,10 +978,12 @@ fn with_version_query(url: &str, version_id: i64) -> String {
     }
 }
 
+/// Hide-NSFW / recommended-resource filter: Soft (level > 1) still counts as NSFW.
+/// Page host uses `model_page_is_nsfw` (Mature+ only) — keep these separate.
 fn value_is_nsfw(v: &Value) -> bool {
     let flag = v.get("nsfw").and_then(|x| x.as_bool()).unwrap_or(false);
     let level = v.get("nsfwLevel").and_then(|x| x.as_i64());
-    model_page_is_nsfw(flag, level)
+    flag || level.is_some_and(|n| n > 1)
 }
 
 /// Map Civitai `recommendedResources` (nested `model.getById` shape, or a flat
@@ -1256,11 +1258,7 @@ fn parse_model_card(item: &Value, detailed: bool) -> CivitaiModelCard {
         .get("publishedAt")
         .and_then(|x| x.as_str())
         .map(|s| s.to_string())
-        .or_else(|| {
-            model_versions
-                .first()
-                .and_then(|v| v.created_at.clone())
-        });
+        .or_else(|| model_versions.first().and_then(|v| v.created_at.clone()));
 
     CivitaiModelCard {
         id,
@@ -2334,9 +2332,11 @@ fn models_search_url(params: &ModelsSearchParams<'_>) -> String {
         url.push_str(&urlencoding_lite(period));
     }
     if let Some(base) = params.base_models.map(str::trim).filter(|s| !s.is_empty()) {
-        // Civitai accepts repeated baseModels=; send one family string like related_checkpoints.
-        url.push_str("&baseModels=");
-        url.push_str(&urlencoding_lite(base));
+        // Civitai accepts repeated baseModels=; split comma-joined Freya query values.
+        for part in base.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            url.push_str("&baseModels=");
+            url.push_str(&urlencoding_lite(part));
+        }
     }
     if let Some(cursor) = clean_image_cursor(params.cursor) {
         url.push_str("&cursor=");
@@ -2538,6 +2538,20 @@ mod tests {
         assert!(filtered.contains("cursor=abc%7C123"));
         assert!(filtered.contains("types=LORA"));
         assert!(filtered.contains("types=LoCon"));
+        let multi_base = models_search_url(&ModelsSearchParams {
+            query: "character",
+            limit: 20,
+            types: &["LORA"],
+            nsfw: false,
+            sort: None,
+            period: None,
+            base_models: Some("Illustrious,SDXL 1.0,Pony"),
+            cursor: None,
+        });
+        assert!(multi_base.contains("baseModels=Illustrious"));
+        assert!(multi_base.contains("baseModels=SDXL%201.0"));
+        assert!(multi_base.contains("baseModels=Pony"));
+        assert!(!multi_base.contains("baseModels=Illustrious,SDXL"));
         // LyCORIS is not a Civitai API enum value — map to LoCon and dedupe.
         let lyco = models_search_url(&ModelsSearchParams {
             query: "Umamusum",
