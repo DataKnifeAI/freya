@@ -1087,7 +1087,17 @@ html.chat-busy, html.chat-busy * { cursor: none !important; }
 .tabs button:hover { color: var(--mist-light); }
 .tabs button.active { background: transparent; color: var(--chrome-text); border-bottom-color: var(--apricot); }
 
-.lora-row { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 0.6rem; }
+/* Match Agent Gallery tile density for Search / Favorites / Installed. */
+.lora-row,
+.lora-row.agent-gallery-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 0.9rem;
+  list-style: none;
+  margin: 0.6rem 0 0;
+  padding: 0;
+  align-items: start;
+}
 /* Agent-tab match table: one asset per row. Thumb matches the Installed card column (190px, 4/3). */
 .style-matches {
   display: grid; gap: 0.4rem;
@@ -1128,8 +1138,8 @@ html.chat-busy, html.chat-busy * { cursor: none !important; }
 }
 .lora-card.asset-match-row .lora-card-thumb {
   width: 190px;
+  height: 142px;
   aspect-ratio: 4 / 3;
-  height: auto;
 }
 .lora-card.asset-match-row .lora-card-body { min-width: 0; }
 .lora-card.asset-match-row h4,
@@ -1139,15 +1149,37 @@ html.chat-busy, html.chat-busy * { cursor: none !important; }
   white-space: nowrap;
 }
 .lora-card.asset-match-row .lora-card-actions { justify-content: flex-end; flex-wrap: nowrap; }
-.lora-card { border-top: 2px solid var(--apricot-line); padding: 0.55rem 0.1rem 0.3rem; display: grid; gap: 0.4rem; align-content: start; }
+.lora-card {
+  border-top: none;
+  padding: 0;
+  display: grid;
+  gap: 0.4rem;
+  align-content: start;
+  min-width: 0;
+}
+.lora-card.agent-gallery-tile { position: relative; }
 .lora-card-thumb {
-  position: relative; aspect-ratio: 4 / 3; overflow: hidden; background: var(--img-bg);
-  border: 1px solid var(--chrome-line-soft);
+  position: relative; overflow: hidden; background: #111;
+  border: 1px solid var(--line);
+  /* Portrait-aligned fixed frame — scale to fit, no variable card heights. */
+  height: 320px;
+  aspect-ratio: 3 / 4;
 }
-.lora-card-thumb img {
-  position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; z-index: 1;
+.lora-card-thumb img,
+.lora-card-thumb video,
+.lora-card .agent-gallery-shot img,
+.lora-card .agent-gallery-shot video {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  object-fit: contain; display: block; z-index: 1; background: #111;
 }
-.lora-card-thumb img.is-broken { display: none; }
+.lora-card-thumb img.is-broken,
+.lora-card .agent-gallery-shot img.is-broken { display: none; }
+.lora-card .agent-gallery-shot {
+  position: relative;
+  height: 320px;
+  aspect-ratio: 3 / 4;
+  overflow: hidden;
+}
 .lora-card-thumb-fallback {
   position: absolute; inset: 0; display: grid; place-items: center;
   font-size: 0.72rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
@@ -1194,21 +1226,31 @@ html.chat-busy, html.chat-busy * { cursor: none !important; }
 .agent-gallery-shot {
   display: block; width: 100%; padding: 0; border: 1px solid var(--line);
   background: #111; color: inherit; cursor: pointer;
+  position: relative;
+  height: 320px;
+  aspect-ratio: 3 / 4;
+  overflow: hidden;
 }
 .agent-gallery-shot:hover { border-color: var(--ember); }
 .agent-gallery-shot img,
 .agent-gallery-shot video,
 .agent-gallery-thumb-empty {
-  width: 100%; min-height: 320px; max-height: 640px; object-fit: contain;
-  background: #111; display: block;
+  width: 100%; height: 100%; min-height: 0; max-height: none;
+  object-fit: contain; background: #111; display: block;
 }
-.agent-gallery-thumb-empty { border: 1px solid var(--mat-line); }
+.agent-gallery-thumb-empty {
+  border: 1px solid var(--mat-line);
+  display: grid; place-items: center;
+  color: var(--chrome-muted); font-size: 0.72rem; font-weight: 700;
+  letter-spacing: 0.08em; text-transform: uppercase;
+}
 .agent-gallery-tile-actions {
   display: flex; flex-wrap: wrap; justify-content: flex-start; align-items: center;
   gap: 0.3rem;
 }
 /* Mat ink and ember hover, same as the salon controls. The Civitai glyph keeps its host color. */
 .pane-right .agent-gallery-tile-actions .icon-btn,
+.pane-right .lora-card .agent-gallery-tile-actions .icon-btn,
 .community-image-modal .agent-gallery-actions .icon-btn {
   width: 2.1rem; height: 2.1rem; padding: 0; flex: none; line-height: 1;
   display: inline-flex; align-items: center; justify-content: center;
@@ -1234,9 +1276,37 @@ html.chat-busy, html.chat-busy * { cursor: none !important; }
   font-size: 0.72rem; line-height: 1.35; color: var(--chrome-muted);
 }
 .agent-gallery-sentinel { height: 1px; }
-.community-image-modal { width: min(920px, 100%); }
+/* Details modals scale with the window (~80% of viewport). */
+.community-image-modal,
+.civitai-modal.community-image-modal,
+.civitai-asset-modal,
+.freya-gallery-modal {
+  width: min(80vw, 100%);
+  max-width: 80vw;
+  height: min(80vh, 100%);
+  max-height: 80vh;
+  display: flex;
+  flex-direction: column;
+}
+.community-image-modal .civitai-modal-gallery {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  overflow: auto;
+}
 .community-image-modal .civitai-modal-gallery > img,
-.community-image-modal .civitai-modal-gallery > video { max-height: 70vh; }
+.community-image-modal .civitai-modal-gallery > video {
+  max-width: 100%;
+  max-height: min(60vh, 100%);
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
+.community-image-modal .civitai-modal-body {
+  overflow: auto;
+  max-height: 28%;
+}
 .community-image-modal .civitai-modal-head h3 { margin: 0; }
 .community-image-modal .civitai-modal-head .agent-gallery-actions {
   margin-left: auto; justify-content: flex-end;
@@ -1248,13 +1318,15 @@ html.chat-busy, html.chat-busy * { cursor: none !important; }
 .civitai-asset-modal .civitai-modal-head .agent-gallery-actions {
   margin-left: auto; justify-content: flex-end;
 }
+/* Parent Gallery uses Agent Gallery tile grid (do not force a column stack). */
 .salon-wall-gallery {
   list-style: none;
   margin: 0.6rem 0 0;
   padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 0.55rem;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 0.9rem;
+  align-items: start;
 }
 .salon-wall-item {
   display: flex;

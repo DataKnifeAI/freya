@@ -468,7 +468,11 @@ impl CivitaiClient {
                 if let Some(imgs) = &ver.image_urls {
                     if !imgs.is_empty() {
                         detail.image_urls = Some(imgs.clone());
-                        detail.thumbnail_url = Some(imgs[0].clone());
+                        detail.thumbnail_url = imgs
+                            .iter()
+                            .find(|u| !civitai_video_url(u))
+                            .cloned()
+                            .or_else(|| imgs.first().cloned());
                     }
                 }
                 if let Some(file) = pick_primary_file(&ver.files) {
@@ -1053,6 +1057,7 @@ fn parse_model_version(ver: &Value, image_limit: usize) -> CivitaiModelVersion {
     if let Some(images) = images {
         for img in images.iter().take(image_limit) {
             if let Some(u) = img.get("url").and_then(|u| u.as_str()) {
+                // Keep video URLs (animated previews) alongside stills.
                 image_urls.push(u.to_string());
                 if example_prompt.is_none() {
                     example_prompt = img
@@ -1180,11 +1185,14 @@ fn parse_model_card(item: &Value, detailed: bool) -> CivitaiModelCard {
         }
         if let Some(imgs) = ver.image_urls.as_ref() {
             for u in imgs {
-                if thumbnail.is_none() {
-                    thumbnail = Some(u.clone());
-                }
                 image_urls.push(u.clone());
             }
+            // Prefer a still for card thumbs — leading Civitai showcase rows are often video.
+            thumbnail = imgs
+                .iter()
+                .find(|u| !civitai_video_url(u))
+                .cloned()
+                .or_else(|| imgs.first().cloned());
         }
         example_prompt = ver.example_prompt.clone();
     }
@@ -2581,6 +2589,49 @@ mod tests {
             card.civitai_url.as_deref(),
             Some("https://civitai.com/models/42?modelVersionId=100")
         );
+    }
+
+    #[test]
+    fn parse_card_prefers_still_thumbnail_when_showcase_leads_with_video() {
+        let item = json!({
+            "id": 1319790,
+            "name": "Frankie Foster",
+            "type": "LORA",
+            "nsfw": false,
+            "creator": { "username": "YeiyeiArt" },
+            "modelVersions": [{
+                "id": 1490040,
+                "name": "Illustrious",
+                "files": [{
+                    "id": 1,
+                    "name": "frankie.safetensors",
+                    "primary": true,
+                    "downloadUrl": "https://civitai.com/api/download/models/1"
+                }],
+                "images": [
+                    {
+                        "type": "video",
+                        "url": "https://image.civitai.com/x/a/original=true/61422271.mp4"
+                    },
+                    {
+                        "type": "image",
+                        "url": "https://image.civitai.com/x/a/original=true/61422467.jpeg"
+                    }
+                ]
+            }]
+        });
+        let card = parse_model_card(&item, true);
+        assert!(
+            card.thumbnail_url
+                .as_deref()
+                .unwrap_or("")
+                .ends_with("61422467.jpeg"),
+            "card thumb should skip leading mp4: {:?}",
+            card.thumbnail_url
+        );
+        let urls = card.image_urls.unwrap_or_default();
+        assert!(urls.iter().any(|u| u.ends_with(".mp4")));
+        assert!(urls.iter().any(|u| u.ends_with(".jpeg")));
     }
 
     #[test]
