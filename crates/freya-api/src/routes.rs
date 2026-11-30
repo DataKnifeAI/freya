@@ -7173,7 +7173,11 @@ pub async fn auth_login(
     }
     let user = state
         .users
-        .upsert_user(&admin_user, Some(crate::users::ROLE_ADMIN), Some(&admin_user))
+        .upsert_user(
+            &admin_user,
+            Some(crate::users::ROLE_ADMIN),
+            Some(&admin_user),
+        )
         .await
         .map_err(|e| ApiError::Msg(e.to_string()))?;
     let token = state
@@ -7333,9 +7337,7 @@ fn require_admin(user: &crate::users::AuthUser) -> ApiResult<()> {
     if user.is_admin() {
         Ok(())
     } else {
-        Err(ApiError::Unauthorized(
-            "Admin role required".into(),
-        ))
+        Err(ApiError::Unauthorized("Admin role required".into()))
     }
 }
 

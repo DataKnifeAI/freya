@@ -139,9 +139,7 @@ impl UserStore {
     async fn ensure_bootstrap_admins(&self) -> anyhow::Result<()> {
         // Seed well-known admins; existing roles are not downgraded.
         for name in ["admin", "lee"] {
-            let _ = self
-                .upsert_user(name, Some(ROLE_ADMIN), Some(name))
-                .await?;
+            let _ = self.upsert_user(name, Some(ROLE_ADMIN), Some(name)).await?;
         }
         Ok(())
     }
