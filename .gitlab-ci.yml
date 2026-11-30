@@ -185,7 +185,8 @@ publish-web:
   script: *build-one
 
 # ---------------------------------------------------------------------------
-# Tags: crane copy :$sha → :$tag (and :latest). Main always published SHA first.
+# Tags: crane retag only (:$sha → :$tag + :latest). No image rebuild.
+# Main always published SHA first via publish-rust / publish-web.
 # ---------------------------------------------------------------------------
 .retag:
   stage: docker
@@ -208,27 +209,28 @@ publish-web:
       crane copy "$DEST:$SHA_TAG" "$DEST:latest"
       echo "Retag complete for $IMAGE_NAME@$CI_COMMIT_TAG"
 
-publish-operator:
+# Job names use retag-* so the tag pipeline UI is not confused with rebuilds.
+retag-operator:
   extends: .retag
   variables:
     IMAGE_NAME: freya-operator
 
-publish-api:
+retag-api:
   extends: .retag
   variables:
     IMAGE_NAME: freya-api
 
-publish-worker:
+retag-worker:
   extends: .retag
   variables:
     IMAGE_NAME: freya-diffusion-worker
 
-publish-mcp:
+retag-mcp:
   extends: .retag
   variables:
     IMAGE_NAME: freya-mcp
 
-publish-web-tag:
+retag-web:
   extends: .retag
   variables:
     IMAGE_NAME: freya-web
@@ -258,7 +260,7 @@ deploy:
   tags:
     - kubernetes
   needs:
-    - publish-operator
+    - retag-operator
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/'
   variables:

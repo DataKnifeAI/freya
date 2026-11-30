@@ -1,7 +1,7 @@
 namespace: freya-system
 resources:
-  - ../rbac/service_account.yaml
-  - ../rbac/role.yaml
-  - ../rbac/role_binding.yaml
-  - ../manager/deployment.yaml
+  # Directory bases (not ../path/file.yaml) so kubectl apply -k / kustomize
+  # LoadRestrictionsRootOnly accepts sibling packages under config/.
+  - ../rbac
+  - ../manager
   - namespace.yaml
