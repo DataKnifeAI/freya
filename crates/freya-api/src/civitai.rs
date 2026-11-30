@@ -100,11 +100,20 @@ pub fn canonical_search_type(raw: &str) -> Result<&'static str, String> {
 }
 
 /// True when a Civitai card `type` is the requested agent search type.
+/// `LyCORIS` and `LoCon` are equivalent: Civitai has no LyCORIS enum value, so
+/// searches for LyCORIS query `types=LoCon` and cards come back as `LoCon`.
 pub fn same_search_type(model_type: &str, canon: &str) -> bool {
     match canonical_search_type(model_type) {
-        Ok(got) => got == canon,
+        Ok(got) => search_type_equiv(got, canon),
         Err(_) => false,
     }
+}
+
+fn search_type_equiv(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    matches!((a, b), ("LyCORIS", "LoCon") | ("LoCon", "LyCORIS"))
 }
 
 /// True when `model_type` is a Freya-supported installable asset.
@@ -2408,6 +2417,11 @@ mod tests {
         assert!(canonical_search_type("Upscaler").is_err());
         assert!(same_search_type("Embedding", "TextualInversion"));
         assert!(!same_search_type("Checkpoint", "LORA"));
+        // LyCORIS searches hit LoCon cards (Civitai API type).
+        assert!(same_search_type("LoCon", "LyCORIS"));
+        assert!(same_search_type("LyCORIS", "LoCon"));
+        assert!(same_search_type("locon", "LyCORIS"));
+        assert!(!same_search_type("LORA", "LyCORIS"));
     }
 
     #[test]
