@@ -8,7 +8,14 @@
 #   FACELESS_CONFIG    — non-secret YAML: cluster/context/namespace/kubeconfig_var
 #
 # Versioning: semver tags v0.1.<pipeline_iid> (schematic-style; not scroll-*).
-# Release on main stamps the tag; the tag pipeline rebuilds/pushes :$tag and deploys.
+# Release on main stamps the tag; the tag pipeline retags Harbor :$sha → :$tag
+# (no cargo / docker rebuild) then deploys.
+#
+# Build performance:
+#   - Main: one Rust job builds operator/api/worker/mcp sequentially so registry
+#     cache shares the cargo builder layer (avoids 4× cold cargo).
+#   - Web publishes in parallel with its own cache ref.
+#   - Tag pipelines only crane-copy existing SHA tags.
 
 stages:
   - docker
@@ -23,11 +30,27 @@ variables:
   IMAGE_WORKER: freya-diffusion-worker
   IMAGE_MCP: freya-mcp
   FREYA_SEMVER_MAJOR_MINOR: "0.1"
+  CACHE_IMAGE_RUST: $HARBOR_REGISTRY/$HARBOR_PROJECT/freya-buildcache
+  CACHE_IMAGE_WEB: $HARBOR_REGISTRY/$HARBOR_PROJECT/freya-web-buildcache
 
 workflow:
   rules:
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+.harbor-auth: &harbor-auth
+  - |
+    set -euo pipefail
+    if [ -z "${HARBOR_REGISTRY:-}" ] || [ -z "${HARBOR_PROJECT:-}" ]; then
+      echo "HARBOR_REGISTRY and HARBOR_PROJECT CI variables are required"
+      exit 1
+    fi
+    HARBOR_AUTH_USER="${HARBOR_USERNAME:-${HARBOR_USER:-}}"
+    if [ -n "$HARBOR_AUTH_USER" ] && [ -n "${HARBOR_PASSWORD:-}" ]; then
+      AUTH=$(printf '%s' "$HARBOR_AUTH_USER:$HARBOR_PASSWORD" | base64 | tr -d '\n')
+      mkdir -p ~/.docker
+      printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$HARBOR_REGISTRY" "$AUTH" > ~/.docker/config.json
+    fi
 
 .harbor-buildkit:
   stage: docker
@@ -35,36 +58,21 @@ workflow:
     name: moby/buildkit:rootless
     entrypoint: [""]
   tags:
-    - kubernetes
-  rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-    - if: $CI_COMMIT_TAG
-  before_script:
-    - |
-      set -euo pipefail
-      if [ -z "${HARBOR_REGISTRY:-}" ] || [ -z "${HARBOR_PROJECT:-}" ]; then
-        echo "HARBOR_REGISTRY and HARBOR_PROJECT CI variables are required"
-        exit 1
-      fi
-      HARBOR_AUTH_USER="${HARBOR_USERNAME:-${HARBOR_USER:-}}"
-      if [ -n "$HARBOR_AUTH_USER" ] && [ -n "${HARBOR_PASSWORD:-}" ]; then
-        AUTH=$(printf '%s' "$HARBOR_AUTH_USER:$HARBOR_PASSWORD" | base64 | tr -d '\n')
-        mkdir -p ~/.docker
-        printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$HARBOR_REGISTRY" "$AUTH" > ~/.docker/config.json
-      fi
+    - iaas
+  before_script: *harbor-auth
 
-.publish-script: &publish-script
+.build-one: &build-one
   - |
     set -euo pipefail
     DEST="$HARBOR_REGISTRY/$HARBOR_PROJECT/$IMAGE_NAME"
     SHA_TAG="${CI_COMMIT_SHORT_SHA:-$CI_PIPELINE_ID}"
+    CACHE_REF="${CACHE_REF:-$CACHE_IMAGE_RUST}"
     OUTPUT_FLAGS="--output type=image,name=$DEST:latest,push=true"
     OUTPUT_FLAGS="$OUTPUT_FLAGS --output type=image,name=$DEST:$SHA_TAG,push=true"
     if [ -n "${CI_COMMIT_TAG:-}" ]; then
       OUTPUT_FLAGS="$OUTPUT_FLAGS --output type=image,name=$DEST:$CI_COMMIT_TAG,push=true"
     fi
-    echo "Building $IMAGE_NAME → $DEST (sha=$SHA_TAG tag=${CI_COMMIT_TAG:-none})"
-    # TARGET_OPT is empty for Dockerfile.web; otherwise e.g. --opt target=operator
+    echo "Building $IMAGE_NAME → $DEST (sha=$SHA_TAG tag=${CI_COMMIT_TAG:-none}) cache=$CACHE_REF"
     # shellcheck disable=SC2086
     buildctl-daemonless.sh build \
       --frontend dockerfile.v0 \
@@ -72,39 +80,91 @@ workflow:
       --local dockerfile=. \
       --opt filename="$DOCKERFILE" \
       $TARGET_OPT \
+      --import-cache type=registry,ref="$CACHE_REF" \
+      --export-cache type=registry,ref="$CACHE_REF",mode=max \
       $OUTPUT_FLAGS
 
-publish-operator:
+# ---------------------------------------------------------------------------
+# Main: Rust images sequential (shared BuildKit registry cache); web parallel
+# ---------------------------------------------------------------------------
+publish-rust:
   extends: .harbor-buildkit
-  variables:
-    IMAGE_NAME: freya-operator
-    DOCKERFILE: Dockerfile
-    TARGET_OPT: "--opt target=operator"
-  script: *publish-script
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - |
+      set -euo pipefail
+      SHA_TAG="${CI_COMMIT_SHORT_SHA:-$CI_PIPELINE_ID}"
+      CACHE_REF="$CACHE_IMAGE_RUST"
+      USE_DAEMON=0
+      BUILDCTL=(buildctl-daemonless.sh)
 
-publish-api:
-  extends: .harbor-buildkit
-  variables:
-    IMAGE_NAME: freya-api
-    DOCKERFILE: Dockerfile
-    TARGET_OPT: "--opt target=api"
-  script: *publish-script
+      # Prefer one long-lived daemon so targets share the builder layer in-memory.
+      # Fall back to daemonless + registry cache if rootlesskit cannot start.
+      if command -v rootlesskit >/dev/null 2>&1 && command -v buildkitd >/dev/null 2>&1; then
+        export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/xdg-runtime}"
+        mkdir -p "$XDG_RUNTIME_DIR"
+        chmod 700 "$XDG_RUNTIME_DIR" || true
+        SOCK="${XDG_RUNTIME_DIR}/freya-buildkit.sock"
+        rm -f "$SOCK"
+        rootlesskit buildkitd --addr "unix://${SOCK}" >/tmp/buildkitd.log 2>&1 &
+        BK_PID=$!
+        cleanup() { kill "$BK_PID" 2>/dev/null || true; }
+        trap cleanup EXIT
+        for _ in $(seq 1 45); do
+          if BUILDKIT_HOST="unix://${SOCK}" buildctl debug workers >/dev/null 2>&1; then
+            USE_DAEMON=1
+            export BUILDKIT_HOST="unix://${SOCK}"
+            BUILDCTL=(buildctl)
+            echo "Using long-lived buildkitd at $BUILDKIT_HOST"
+            break
+          fi
+          sleep 1
+        done
+        if [ "$USE_DAEMON" != "1" ]; then
+          echo "buildkitd failed to start; falling back to buildctl-daemonless.sh"
+          cat /tmp/buildkitd.log || true
+          kill "$BK_PID" 2>/dev/null || true
+          trap - EXIT
+        fi
+      fi
 
-publish-worker:
-  extends: .harbor-buildkit
-  variables:
-    IMAGE_NAME: freya-diffusion-worker
-    DOCKERFILE: Dockerfile
-    TARGET_OPT: "--opt target=worker"
-  script: *publish-script
+      build_target() {
+        IMAGE_NAME="$1"
+        TARGET="$2"
+        EXPORT="$3"
+        DEST="$HARBOR_REGISTRY/$HARBOR_PROJECT/$IMAGE_NAME"
+        echo "=== Building $IMAGE_NAME (target=$TARGET export_cache=$EXPORT daemon=$USE_DAEMON) ==="
+        OUTPUT_FLAGS="--output type=image,name=$DEST:latest,push=true"
+        OUTPUT_FLAGS="$OUTPUT_FLAGS --output type=image,name=$DEST:$SHA_TAG,push=true"
+        CACHE_FLAGS="--import-cache type=registry,ref=$CACHE_REF"
+        # With a shared daemon, export once at the end. Daemonless needs export early
+        # so the next invocation can import the builder layer.
+        if [ "$EXPORT" = "1" ]; then
+          CACHE_FLAGS="$CACHE_FLAGS --export-cache type=registry,ref=$CACHE_REF,mode=max"
+        fi
+        # shellcheck disable=SC2086
+        "${BUILDCTL[@]}" build \
+          --frontend dockerfile.v0 \
+          --local context=. \
+          --local dockerfile=. \
+          --opt filename=Dockerfile \
+          --opt "target=$TARGET" \
+          $CACHE_FLAGS \
+          $OUTPUT_FLAGS
+      }
 
-publish-mcp:
-  extends: .harbor-buildkit
-  variables:
-    IMAGE_NAME: freya-mcp
-    DOCKERFILE: Dockerfile
-    TARGET_OPT: "--opt target=mcp"
-  script: *publish-script
+      if [ "$USE_DAEMON" = "1" ]; then
+        build_target "$IMAGE_OPERATOR" operator 0
+        build_target "$IMAGE_API" api 0
+        build_target "$IMAGE_WORKER" worker 0
+        build_target "$IMAGE_MCP" mcp 1
+      else
+        build_target "$IMAGE_OPERATOR" operator 1
+        build_target "$IMAGE_API" api 0
+        build_target "$IMAGE_WORKER" worker 0
+        build_target "$IMAGE_MCP" mcp 1
+      fi
 
 publish-web:
   extends: .harbor-buildkit
@@ -112,18 +172,67 @@ publish-web:
     IMAGE_NAME: freya-web
     DOCKERFILE: Dockerfile.web
     TARGET_OPT: ""
-  script: *publish-script
+    CACHE_REF: $CACHE_IMAGE_WEB
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script: *build-one
+
+# ---------------------------------------------------------------------------
+# Tags: crane copy :$sha → :$tag (and :latest). Main always published SHA first.
+# ---------------------------------------------------------------------------
+.retag:
+  stage: docker
+  image:
+    name: gcr.io/go-containerregistry/crane:debug
+    entrypoint: [""]
+  tags:
+    - iaas
+  rules:
+    - if: $CI_COMMIT_TAG
+  before_script: *harbor-auth
+  script:
+    - |
+      set -euo pipefail
+      DEST="$HARBOR_REGISTRY/$HARBOR_PROJECT/$IMAGE_NAME"
+      SHA_TAG="${CI_COMMIT_SHORT_SHA}"
+      echo "Retag $DEST:$SHA_TAG → :$CI_COMMIT_TAG and :latest"
+      crane digest "$DEST:$SHA_TAG" >/dev/null
+      crane copy "$DEST:$SHA_TAG" "$DEST:$CI_COMMIT_TAG"
+      crane copy "$DEST:$SHA_TAG" "$DEST:latest"
+      echo "Retag complete for $IMAGE_NAME@$CI_COMMIT_TAG"
+
+publish-operator:
+  extends: .retag
+  variables:
+    IMAGE_NAME: freya-operator
+
+publish-api:
+  extends: .retag
+  variables:
+    IMAGE_NAME: freya-api
+
+publish-worker:
+  extends: .retag
+  variables:
+    IMAGE_NAME: freya-diffusion-worker
+
+publish-mcp:
+  extends: .retag
+  variables:
+    IMAGE_NAME: freya-mcp
+
+publish-web-tag:
+  extends: .retag
+  variables:
+    IMAGE_NAME: freya-web
 
 release:
   stage: release
   image: registry.gitlab.com/gitlab-org/cli:latest
   tags:
-    - kubernetes
+    - iaas
   needs:
-    - publish-operator
-    - publish-api
-    - publish-worker
-    - publish-mcp
+    - publish-rust
     - publish-web
   rules:
     - if: $CI_COMMIT_TAG
@@ -140,7 +249,7 @@ deploy:
   stage: deploy
   image: bitnami/kubectl:latest
   tags:
-    - kubernetes
+    - iaas
   needs:
     - publish-operator
   rules:

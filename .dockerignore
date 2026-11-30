@@ -17,6 +17,11 @@ web/node_modules/
 web/dist/
 data/
 legacy/
+docs/
+packs/**/*.md
 *.png
 *.md
 .github/
+.cursor/
+**/.DS_Store
+**/Thumbs.db
