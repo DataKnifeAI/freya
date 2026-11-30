@@ -2259,9 +2259,8 @@ function assetSearchHaystack(item) {
     .toLowerCase();
 }
 
-/** favoritedAt ISO, installedAt unix secs (worker), or updatedAt ISO → ms. */
-function assetRecencyMs(item) {
-  const raw = item?.favoritedAt ?? item?.installedAt ?? item?.updatedAt ?? "";
+/** Parse favoritedAt / installedAt / Civitai timestamps → ms (0 if unknown). */
+function parseAssetTimeMs(raw) {
   if (raw == null || raw === "") return 0;
   const n = Number(raw);
   if (Number.isFinite(n) && n > 0) {
@@ -2271,6 +2270,26 @@ function assetRecencyMs(item) {
   }
   const parsed = Date.parse(String(raw));
   return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function assetRecencyMs(item) {
+  const versionCreated =
+    item?.modelVersions?.find((v) => String(v?.id) === String(item?.versionId))?.createdAt ||
+    item?.modelVersions?.[0]?.createdAt ||
+    "";
+  const candidates = [
+    item?.favoritedAt,
+    item?.installedAt,
+    item?.updatedAt,
+    item?.publishedAt,
+    item?.createdAt,
+    versionCreated,
+  ];
+  for (const raw of candidates) {
+    const ms = parseAssetTimeMs(raw);
+    if (ms > 0) return ms;
+  }
+  return 0;
 }
 
 function assetDownloadCount(item) {
@@ -2338,19 +2357,19 @@ function filterSortLibraryItems(
   if (authorList.length) {
     out = out.filter((item) => {
       const a = assetAuthor(item).toLowerCase();
-      return a && authorList.some((want) => a === want || a.includes(want));
+      return a && authorList.some((want) => a === want);
     });
   }
   if (tagList.length) {
     out = out.filter((item) => {
       const have = assetTags(item).map((t) => t.toLowerCase());
-      return tagList.some((want) => have.some((t) => t === want || t.includes(want)));
+      return tagList.some((want) => have.some((t) => t === want));
     });
   }
   if (modelList.length) {
     out = out.filter((item) => {
       const m = assetModelLabel(item).toLowerCase();
-      return m && modelList.some((want) => m === want || m.includes(want));
+      return m && modelList.some((want) => m === want);
     });
   }
   if (q) out = out.filter((item) => assetSearchHaystack(item).includes(q));
@@ -9629,11 +9648,15 @@ export default function App() {
         </section>
       )}
 
-      {tab === "gallery" && previewResult && batchResults.length <= 1 && (
+      {tab === "gallery" && previewResult && (
         <section className="salon salon-single" aria-label="Selected image">
           <div className="salon-head">
             <span className="t-kind">
-              {previewIsLatest ? "Latest image" : "Selected image"}
+              {batchResults.length > 1
+                ? "Selected variation"
+                : previewIsLatest
+                  ? "Latest image"
+                  : "Selected image"}
             </span>
           </div>
           <figure className="salon-feature">
@@ -9997,7 +10020,8 @@ export default function App() {
                 <p className="hint">Worker needed to Install — search / favorite / pin work now.</p>
               )}
               {(() => {
-                const opts = libraryOptionLists(civitaiItems, searchQueryLocal);
+                // Options from full API page — do not haystack-filter by the Civitai query.
+                const opts = libraryOptionLists(civitaiItems, "");
                 return (
                   <LibraryFilterBar
                     query={searchQueryLocal}
@@ -10086,8 +10110,9 @@ export default function App() {
                 })}
               </div>
               {(() => {
+                // API already matched searchQueryLocal — only apply multi-selects + sort locally.
                 const list = filterSortLibraryItems(civitaiItems, {
-                  query: searchQueryLocal,
+                  query: "",
                   authors: searchAuthors,
                   tags: searchTags,
                   types: searchTypesFilter,
