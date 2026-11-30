@@ -82,14 +82,18 @@ pub fn installed_checkpoint_for_image(
     if ck.is_empty() {
         return None;
     }
-    inventory.installed.iter().find(|asset| {
-        asset.name.eq_ignore_ascii_case(ck)
-            || asset
-                .path
-                .rsplit(['/', '\\'])
-                .next()
-                .is_some_and(|stem| stem.eq_ignore_ascii_case(ck))
-    }).cloned()
+    inventory
+        .installed
+        .iter()
+        .find(|asset| {
+            asset.name.eq_ignore_ascii_case(ck)
+                || asset
+                    .path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .is_some_and(|stem| stem.eq_ignore_ascii_case(ck))
+        })
+        .cloned()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -151,7 +155,10 @@ pub fn pins_from_artifact_meta(meta: &ArtifactMeta) -> Vec<Value> {
             })
             .collect();
     }
-    meta.loras.iter().map(|n| json!({ "name": n, "scale": 1.0 })).collect()
+    meta.loras
+        .iter()
+        .map(|n| json!({ "name": n, "scale": 1.0 }))
+        .collect()
 }
 
 pub fn pins_from_community(
@@ -291,13 +298,10 @@ pub fn apply_gallery_meta(
                     installable: None,
                     dest_path: None,
                 };
-                let hit = inventory
-                    .installed
-                    .iter()
-                    .find(|asset| {
-                        resource_matches(&resource, asset)
-                            || l.path.as_deref() == Some(asset.path.as_str())
-                    });
+                let hit = inventory.installed.iter().find(|asset| {
+                    resource_matches(&resource, asset)
+                        || l.path.as_deref() == Some(asset.path.as_str())
+                });
                 if let Some(asset) = hit {
                     Some(json!({
                         "name": asset.name,
@@ -322,11 +326,7 @@ pub fn apply_gallery_meta(
         .as_ref()
         .map(|c| {
             if let Some(path) = c.path.as_deref() {
-                if inventory
-                    .installed
-                    .iter()
-                    .any(|a| a.path == path)
-                {
+                if inventory.installed.iter().any(|a| a.path == path) {
                     format!("Checkpoint: {}", c.name)
                 } else {
                     format!("Checkpoint “{}” is not installed.", c.name)
@@ -338,9 +338,10 @@ pub fn apply_gallery_meta(
         .unwrap_or_default();
 
     let missing_checkpoint = meta.checkpoint.as_ref().and_then(|c| {
-        let installed = c.path.as_deref().is_some_and(|path| {
-            inventory.installed.iter().any(|a| a.path == path)
-        });
+        let installed = c
+            .path
+            .as_deref()
+            .is_some_and(|path| inventory.installed.iter().any(|a| a.path == path));
         if installed {
             None
         } else {

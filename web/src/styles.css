@@ -501,6 +501,11 @@ button.linkish {
   line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
   overflow: hidden;
 }
+.session-item-summary {
+  font-size: 0.68rem; line-height: 1.35; color: var(--chrome-muted);
+  display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical;
+  overflow: hidden;
+}
 .session-item-meta {
   display: flex; flex-wrap: wrap; gap: 0.35rem 0.55rem; font-size: 0.62rem;
   letter-spacing: 0.04em; text-transform: uppercase; opacity: 0.55; font-weight: 600;
@@ -1204,6 +1209,60 @@ html.chat-busy, html.chat-busy * { cursor: none !important; }
   list-style: none;
   margin: 0.6rem 0 0;
   padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+.salon-wall-item {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0.45rem;
+  background: var(--chrome-field, transparent);
+  min-width: 0;
+}
+.salon-wall-item.selected {
+  outline: 2px solid var(--ember);
+  outline-offset: 1px;
+}
+.salon-wall-shot {
+  display: block;
+  width: 96px;
+  flex: none;
+  padding: 0;
+  border: 1px solid var(--line);
+  background: #111;
+  color: inherit;
+  cursor: pointer;
+}
+.salon-wall-shot:hover { border-color: var(--ember); }
+.salon-wall-shot:focus-visible {
+  outline: 2px solid var(--ember);
+  outline-offset: 2px;
+}
+.salon-wall-shot img,
+.salon-wall-shot video,
+.salon-wall-shot .agent-gallery-thumb-empty {
+  width: 96px;
+  height: 72px;
+  min-height: 72px;
+  max-height: 72px;
+  object-fit: cover;
+  background: #111;
+  display: block;
+}
+.salon-wall-meta {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.75rem;
+  color: var(--chrome-muted);
+}
+.salon-wall-actions {
+  flex: none;
+  border: 0;
+  padding: 0;
 }
 .salon-gallery-tile.selected .agent-gallery-shot {
   outline: 2px solid var(--ember);
@@ -1213,6 +1272,32 @@ html.chat-busy, html.chat-busy * { cursor: none !important; }
   justify-content: flex-start;
   margin-top: 0.5rem;
   padding-top: 0.35rem;
+}
+.civitai-type-chips {
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-bottom: 0.75rem;
+}
+.civitai-type-chip {
+  appearance: none;
+  font: inherit;
+  font-size: 0.72rem;
+  padding: 0.25rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--chrome-muted);
+  cursor: pointer;
+}
+.civitai-type-chip.is-on {
+  border-color: var(--mist, var(--ember));
+  color: var(--chrome-text);
+  background: color-mix(in srgb, var(--mist, var(--ember)) 14%, transparent);
+}
+.library-toolbar {
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  align-items: center;
 }
 a.civitai-open-link.civitai-link-nsfw,
 a.civitai-open-link.civitai-link-nsfw:hover {

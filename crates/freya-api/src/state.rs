@@ -295,6 +295,5 @@ fn assign_secret(current: &mut String, incoming: Option<String>, from_disk: bool
 pub fn normalize_instruction_overrides(raw: HashMap<String, String>) -> HashMap<String, String> {
     raw.into_iter()
         .filter(|(k, v)| crate::styles::is_editable_instruction_mode(k) && !v.trim().is_empty())
-        .map(|(k, v)| (k, v))
         .collect()
 }

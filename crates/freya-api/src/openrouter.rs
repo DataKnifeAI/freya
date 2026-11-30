@@ -1296,7 +1296,7 @@ fn is_text_chat_candidate(m: &Value) -> bool {
         .and_then(|o| o.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>())
         .unwrap_or_default();
-    if !outs.iter().any(|o| *o == "text") {
+    if !outs.contains(&"text") {
         return false;
     }
     // Pure image (or image+audio) generators — not agent chat.

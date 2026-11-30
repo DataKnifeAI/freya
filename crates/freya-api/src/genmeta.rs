@@ -7,7 +7,7 @@
 //! SD 1.5 uses Euler a / cfg 7 / 20 steps / clip skip 1.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -62,6 +62,7 @@ pub struct RecommendedGen {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[derive(Default)]
 pub struct GenerationSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampler: Option<String>,
@@ -101,30 +102,6 @@ pub struct GenerationSettings {
     /// `auto` | `off` | `on` | `prompt-prose` | `prompt-sd`. `off` skips prompt enhance on the next generate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enhance: Option<String>,
-}
-
-impl Default for GenerationSettings {
-    fn default() -> Self {
-        Self {
-            sampler: None,
-            cfg: None,
-            steps: None,
-            clip_skip: None,
-            negative_prompt: None,
-            seed: None,
-            size: None,
-            quantity: None,
-            source: None,
-            source_label: None,
-            locked: false,
-            recommend_key: None,
-            last_seed: None,
-            sampler_applied: None,
-            sampler_note: None,
-            clip_skip_applied: None,
-            enhance: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -266,8 +243,6 @@ pub fn family_default(base: &str) -> FamilyDefault {
         "Pony"
     } else if b.contains("sdxl") || b.contains("xl") {
         "SDXL"
-    } else if b.trim().is_empty() {
-        "Illustrious/Pony/SDXL"
     } else {
         "Illustrious/Pony/SDXL"
     };
@@ -737,7 +712,6 @@ fn norm_key(k: &str) -> String {
 fn norm_sampler(name: &str) -> String {
     let mut s = name.trim().to_ascii_lowercase().replace('_', " ");
     s = s.replace("dpmpp", "dpm++");
-    s = s.replace('+', "+");
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -979,7 +953,7 @@ mod tests {
 
     #[test]
     fn prefers_first_image_meta_with_steps_or_sampler() {
-        let images = vec![
+        let images = [
             json!({ "url": "a", "meta": { "prompt": "only a prompt" } }),
             json!({
                 "url": "b",
@@ -1010,7 +984,7 @@ mod tests {
 
     #[test]
     fn missing_meta_uses_family_and_fills_gaps() {
-        let images = vec![json!({ "meta": { "prompt": "hi" } })];
+        let images = [json!({ "meta": { "prompt": "hi" } })];
         let refs: Vec<&Value> = images.iter().collect();
         assert!(example_from_images(refs).is_none());
         let partial = ExampleMeta {

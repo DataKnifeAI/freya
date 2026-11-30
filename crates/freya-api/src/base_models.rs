@@ -183,9 +183,7 @@ mod tests {
         let hints = vec![LoraBaseHint {
             base_model: Some("Pony".into()),
         }];
-        assert!(resolve_model_from_loras(&hints)
-            .unwrap()
-            .contains("pony"));
+        assert!(resolve_model_from_loras(&hints).unwrap().contains("pony"));
     }
 
     #[test]
@@ -199,14 +197,9 @@ mod tests {
         assert!(!is_usable_local_model(
             "None, letting Freya use Auto default (ZDR-aware)."
         ));
-        assert!(!is_usable_local_model(
-            "black-forest-labs/flux.2-klein-4b"
-        ));
+        assert!(!is_usable_local_model("black-forest-labs/flux.2-klein-4b"));
         assert!(!is_usable_local_model("google/gemini-2.5-flash-image"));
         assert!(filter_local_model(Some("auto")).is_none());
-        assert!(filter_local_model(Some(
-            "checkpoints/pony-diffusion-v6-xl.safetensors"
-        ))
-        .is_some());
+        assert!(filter_local_model(Some("checkpoints/pony-diffusion-v6-xl.safetensors")).is_some());
     }
 }

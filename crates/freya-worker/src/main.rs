@@ -540,7 +540,16 @@ async fn list_dir_assets(app: &App, subdir: &str, kind: &str) -> Vec<Value> {
         let path = format!("{subdir}/{name}");
         let full = app.models_dir.join(&path);
         let meta = read_meta_sidecar(&full).await.unwrap_or_default();
-        let size_bytes = ent.metadata().await.ok().map(|m| m.len());
+        let file_meta = ent.metadata().await.ok();
+        let size_bytes = file_meta.as_ref().map(|m| m.len());
+        // Prefer mtime for “recently installed”; fall back to created time (unix secs).
+        let installed_at = file_meta.as_ref().and_then(|m| {
+            m.modified()
+                .or_else(|_| m.created())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+        });
         let id = name.trim_end_matches(".safetensors").to_string();
         data.push(json!({
             "id": id,
@@ -554,6 +563,7 @@ async fn list_dir_assets(app: &App, subdir: &str, kind: &str) -> Vec<Value> {
             "sizeBytes": size_bytes,
             "source": meta.source,
             "thumbnailUrl": meta.thumbnail_url,
+            "installedAt": installed_at,
         }));
     }
     data.sort_by(|a, b| {
@@ -940,13 +950,13 @@ fn stub_scheduler_note(sampler: Option<&str>) -> (Option<String>, String) {
         ("Euler a", "EulerAncestralDiscreteScheduler")
     } else if key == "euler" {
         ("Euler", "EulerDiscreteScheduler")
-    } else if key.contains("dpm")
+    } else if (key.contains("dpm")
         && key.contains("2m")
         && key.contains("karras")
-        && !key.contains("sde")
+        && !key.contains("sde"))
+        || key.contains("dpm")
+        || key.contains("karras")
     {
-        ("DPM++ 2M Karras", "DPMSolverMultistepScheduler")
-    } else if key.contains("dpm") || key.contains("karras") {
         ("DPM++ 2M Karras", "DPMSolverMultistepScheduler")
     } else if key.contains("euler") {
         ("Euler", "EulerDiscreteScheduler")
