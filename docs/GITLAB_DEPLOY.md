@@ -36,25 +36,25 @@ Studio / worker waits poll until Deployment container images include `$CI_COMMIT
 
 ## Lint `.gitlab-ci.yml` on GitHub (shareable)
 
-GitHub Actions catches YAML footguns (especially **duplicate job keys**, which GitLab silently keeps the last of) without needing a GitLab token:
+GitHub Actions catches YAML footguns (especially **duplicate job keys**, which GitLab silently keeps the last of) without needing a GitLab token. The **reusable** workflow lives in [DataKnifeAI/github-workflows](https://github.com/DataKnifeAI/github-workflows):
 
 | File | Role |
 |------|------|
-| `.yamllint-gitlab-ci.yml` | yamllint config (`key-duplicates` on; style rules off) |
-| `.github/workflows/reusable-lint-gitlab-ci.yml` | **Reusable** workflow (`workflow_call`) |
-| `.github/workflows/lint-gitlab-ci.yml` | Freya caller (root + `legacy/.gitlab-ci.yml`) |
+| `DataKnifeAI/github-workflows` → `reusable-lint-gitlab-ci.yml` + `.yamllint-gitlab-ci.yml` | Shared yamllint (`key-duplicates`) |
+| Freya `.github/workflows/lint-gitlab-ci.yml` | Thin caller (root + `legacy/.gitlab-ci.yml`) |
+| Freya `.yamllint-gitlab-ci.yml` | Optional local override (else shared config) |
 
 Other repos:
 
 ```yaml
 jobs:
   lint-gitlab-ci:
-    uses: DataKnifeAI/freya/.github/workflows/reusable-lint-gitlab-ci.yml@main
+    uses: DataKnifeAI/github-workflows/.github/workflows/reusable-lint-gitlab-ci.yml@main
     with:
       path: .gitlab-ci.yml
 ```
 
-Vendor `.yamllint-gitlab-ci.yml` or rely on the job’s fallback fetch from `freya@main`. Optional later: `glab ci lint` / GitLab CI Lint API when a project token is available (schema-aware; not required for duplicate-key detection).
+Optional later: `glab ci lint` / GitLab CI Lint API when a project token is available (schema-aware; not required for duplicate-key detection).
 
 ## Channel / update-checker (TODO, not implemented)
 
