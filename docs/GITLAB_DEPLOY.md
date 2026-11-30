@@ -32,6 +32,30 @@ Create/update under [Group CI/CD variables](https://gitlab.com/groups/dk-raas/dk
 
 Missing CRs are skipped with a log line (operator deploy still proceeds).
 
+Studio / worker waits poll until Deployment container images include `$CI_COMMIT_TAG` (operator reconcile), then `rollout status` — so the job does not succeed on the previous generation.
+
+## Lint `.gitlab-ci.yml` on GitHub (shareable)
+
+GitHub Actions catches YAML footguns (especially **duplicate job keys**, which GitLab silently keeps the last of) without needing a GitLab token:
+
+| File | Role |
+|------|------|
+| `.yamllint-gitlab-ci.yml` | yamllint config (`key-duplicates` on; style rules off) |
+| `.github/workflows/reusable-lint-gitlab-ci.yml` | **Reusable** workflow (`workflow_call`) |
+| `.github/workflows/lint-gitlab-ci.yml` | Freya caller (root + `legacy/.gitlab-ci.yml`) |
+
+Other repos:
+
+```yaml
+jobs:
+  lint-gitlab-ci:
+    uses: DataKnifeAI/freya/.github/workflows/reusable-lint-gitlab-ci.yml@main
+    with:
+      path: .gitlab-ci.yml
+```
+
+Vendor `.yamllint-gitlab-ci.yml` or rely on the job’s fallback fetch from `freya@main`. Optional later: `glab ci lint` / GitLab CI Lint API when a project token is available (schema-aware; not required for duplicate-key detection).
+
 ## Channel / update-checker (TODO, not implemented)
 
 See Project note (and this heading as the in-repo pointer): research an active checker that notifies users to update using channel tags `stable` / `latest` / `experimental`, including a possible future **split of component repos** (UI / API / MCP / …). Current CI pins explicit semver on CRs; channel promotion and multi-repo channels are later work.

@@ -334,6 +334,28 @@ deploy:
       WORKER_REPO="$HARBOR_REGISTRY/$HARBOR_PROJECT/$IMAGE_WORKER"
       echo "Deploying all Freya release images @$VERSION → operator=$NAMESPACE studio=$STUDIO_NAMESPACE/$STUDIO_NAME worker=$WORKER_NAME"
 
+      # Wait until operator has reconciled Deployment containers to the desired image,
+      # then rollout status — avoids succeeding on the previous generation.
+      wait_deploy_image() {
+        _ns="$1"; _dep="$2"; _want="$3"; _timeout="${4:-300}"
+        _deadline=$(( $(date +%s) + _timeout ))
+        echo "Waiting for $_ns/$_dep containers to include $_want (timeout ${_timeout}s)"
+        while true; do
+          _imgs="$(kubectl -n "$_ns" get "deployment/$_dep" -o jsonpath='{range .spec.template.spec.containers[*]}{.image}{"\n"}{end}' 2>/dev/null || true)"
+          if printf '%s\n' "$_imgs" | grep -qxF "$_want"; then
+            _left=$(( _deadline - $(date +%s) ))
+            [ "$_left" -lt 30 ] && _left=30
+            kubectl -n "$_ns" rollout status "deployment/$_dep" --timeout="${_left}s"
+            return 0
+          fi
+          if [ "$(date +%s)" -ge "$_deadline" ]; then
+            echo "timeout: $_ns/$_dep never showed image $_want (have: ${_imgs:-<none>})" >&2
+            return 1
+          fi
+          sleep 5
+        done
+      }
+
       kubectl apply -f config/crd/freya.dataknife.ai_crds.yaml
       kubectl apply -k config/default
 
@@ -344,7 +366,7 @@ deploy:
         freya.dataknife.ai/version="$VERSION" \
         freya.dataknife.ai/deployed-sha="$CI_COMMIT_SHA" \
         --overwrite
-      kubectl -n "$NAMESPACE" rollout status deployment/freya-operator --timeout=300s
+      wait_deploy_image "$NAMESPACE" freya-operator "$OPERATOR_IMAGE" 300
       echo "Operator rolled: freya-operator@$VERSION"
 
       # --- FreyaStudio (api / ui / mcp) ---
@@ -364,10 +386,10 @@ deploy:
           freya.dataknife.ai/version="$VERSION" \
           freya.dataknife.ai/deployed-sha="$CI_COMMIT_SHA" \
           --overwrite
-        kubectl -n "$STUDIO_NAMESPACE" rollout status "deployment/${STUDIO_NAME}-api" --timeout=300s
-        kubectl -n "$STUDIO_NAMESPACE" rollout status "deployment/${STUDIO_NAME}-ui" --timeout=300s
+        wait_deploy_image "$STUDIO_NAMESPACE" "${STUDIO_NAME}-api" "$API_REPO:$VERSION" 300
+        wait_deploy_image "$STUDIO_NAMESPACE" "${STUDIO_NAME}-ui" "$WEB_REPO:$VERSION" 300
         if kubectl -n "$STUDIO_NAMESPACE" get "deployment/${STUDIO_NAME}-mcp" >/dev/null 2>&1; then
-          kubectl -n "$STUDIO_NAMESPACE" rollout status "deployment/${STUDIO_NAME}-mcp" --timeout=300s
+          wait_deploy_image "$STUDIO_NAMESPACE" "${STUDIO_NAME}-mcp" "$MCP_REPO:$VERSION" 300
         fi
         echo "Studio rolled: $STUDIO_NAME api/ui/mcp @$VERSION"
       fi
@@ -389,7 +411,7 @@ deploy:
           --overwrite
         PLACEMENT="$(kubectl -n "$STUDIO_NAMESPACE" get freyadiffusionworker "$WORKER_NAME" -o jsonpath='{.spec.placement}' 2>/dev/null || true)"
         if [ "$PLACEMENT" = "incluster" ] && kubectl -n "$STUDIO_NAMESPACE" get "deployment/${WORKER_NAME}" >/dev/null 2>&1; then
-          kubectl -n "$STUDIO_NAMESPACE" rollout status "deployment/${WORKER_NAME}" --timeout=300s
+          wait_deploy_image "$STUDIO_NAMESPACE" "$WORKER_NAME" "$WORKER_REPO:$VERSION" 300
           echo "In-cluster worker rolled: $WORKER_NAME @$VERSION"
         else
           echo "Worker CR desired image set to $WORKER_REPO:$VERSION (placement=${PLACEMENT:-unknown})."
