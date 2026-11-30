@@ -6442,8 +6442,9 @@ export default function App() {
 
     if (!q) {
       const pending = civitaiAbortRef.current;
-      civitaiAbortRef.current = null;
       pending?.abort();
+      civitaiAbortRef.current = null;
+      civitaiSearchFlightRef.current = false;
       lastCivitaiSearchQRef.current = "";
       civitaiSearchPagerRef.current = { key: "", cursor: null, done: true };
       setCivitaiItems([]);
@@ -6526,9 +6527,12 @@ export default function App() {
       if (!append) setError(e.message);
       civitaiSearchPagerRef.current = { ...civitaiSearchPagerRef.current, done: true };
     } finally {
-      if (civitaiAbortRef.current === ac) {
+      const stillOwner = civitaiAbortRef.current === ac;
+      if (stillOwner) civitaiAbortRef.current = null;
+      // Clear loading when we finished as owner, or when cleared (ref nulled then aborted)
+      // and no newer search has taken over. A superseding search keeps flight true itself.
+      if (stillOwner || (ac.signal.aborted && civitaiAbortRef.current == null)) {
         civitaiSearchFlightRef.current = false;
-        civitaiAbortRef.current = null;
         setCivitaiSearchMore(false);
         if (!append) setBusy(false);
       }
@@ -6541,12 +6545,14 @@ export default function App() {
     const q = civitaiQ.trim();
     if (!q) {
       const pending = civitaiAbortRef.current;
-      civitaiAbortRef.current = null;
       pending?.abort();
+      civitaiAbortRef.current = null;
+      civitaiSearchFlightRef.current = false;
       lastCivitaiSearchQRef.current = "";
       civitaiSearchPagerRef.current = { key: "", cursor: null, done: true };
       setCivitaiItems([]);
       setBusy(false);
+      setCivitaiSearchMore(false);
       return;
     }
     const t = setTimeout(() => {
@@ -9383,13 +9389,22 @@ export default function App() {
                     </select>
                   </div>
                   <div className="row favorite-type-nav" role="tablist" aria-label="Favorite types">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={favoritesTypeFilter === "all"}
+                      className={favoritesTypeFilter === "all" ? "primary" : "ghost"}
+                      onClick={() => setFavoritesTypeFilter("all")}
+                    >
+                      All
+                    </button>
                     {favoriteTypeTabs.map((entry) => (
                       <button
                         key={entry.id}
                         type="button"
                         role="tab"
-                        aria-selected={entry.id === activeFavoriteType}
-                        className={entry.id === activeFavoriteType ? "primary" : "ghost"}
+                        aria-selected={favoritesTypeFilter === entry.id}
+                        className={favoritesTypeFilter === entry.id ? "primary" : "ghost"}
                         onClick={() => {
                           setFavoriteType(entry.id);
                           setFavoritesTypeFilter(entry.id);
@@ -9399,15 +9414,14 @@ export default function App() {
                       </button>
                     ))}
                   </div>
-                  {activeFavoriteType === "Images" && communityErr ? (
+                  {favoritesTypeFilter === "Images" && communityErr ? (
                     <p className="err">{communityErr}</p>
                   ) : null}
-                  {activeFavoriteType === "Images" && communityNote ? (
+                  {favoritesTypeFilter === "Images" && communityNote ? (
                     <p className="hint">{communityNote}</p>
                   ) : null}
                   {(() => {
-                    const typeForList =
-                      favoritesTypeFilter !== "all" ? favoritesTypeFilter : "all";
+                    const typeForList = favoritesTypeFilter;
                     const showImages = typeForList === "Images";
                     const source = showImages
                       ? imageFavorites
