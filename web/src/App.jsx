@@ -33,7 +33,10 @@ const STUDIO_TABS = [
   "models",
   "worker",
   "settings",
+  "admin",
 ];
+/** Tabs only for admins when user auth is enabled. */
+const ADMIN_ONLY_TABS = new Set(["models", "worker", "settings", "admin"]);
 
 /** Empty Auto fallbacks → API uses Privacy/Alignment built-in matrix. */
 const EMPTY_AUTO_FALLBACKS = {
@@ -1892,6 +1895,14 @@ function readStoredUsername() {
     return "";
   }
 }
+
+function readStoredRole() {
+  try {
+    return (typeof localStorage !== "undefined" && localStorage.getItem("freya.role")) || "";
+  } catch {
+    return "";
+  }
+}
 const IconSearch = () => (
   <Svg>
     <circle cx="11" cy="11" r="6.5" />
@@ -3299,7 +3310,12 @@ export default function App() {
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState("");
   const [sessionUser, setSessionUser] = useState(readStoredUsername);
+  const [sessionRole, setSessionRole] = useState(readStoredRole);
   const [authCta, setAuthCta] = useState("");
+  const [adminUsers, setAdminUsers] = useState([]);
+  const [adminUsersBusy, setAdminUsersBusy] = useState(false);
+  const [adminUsersErr, setAdminUsersErr] = useState("");
+  const workspaceSaveTimerRef = useRef(null);
   const [guidelinesAcked, setGuidelinesAcked] = useState(readGuidelinesAck);
   const [savedMsg, setSavedMsg] = useState("");
   /** Brief UI flash after Settings / Worker save — drives button checkmark + toast. */
@@ -3845,6 +3861,12 @@ export default function App() {
       setError("");
       setAuthCta("");
       void refreshGenMeta();
+      void loadWorkspaceFromServer();
+      // API keys live on the server when user auth is enabled — never keep them in the tab.
+      if (authStatus?.authRequired) {
+        setOpenrouterKey("");
+        setCivitaiKey("");
+      }
     } catch (e) {
       setError(e.message);
     }
@@ -3978,17 +4000,22 @@ export default function App() {
       });
       const tok = res.token || "";
       const who = res.username || loginUser || "admin";
+      const role = res.role || "admin";
       localStorage.setItem("freya.apiToken", tok);
       localStorage.setItem("freya.username", who);
-      localStorage.removeItem("freya.displayName");
+      localStorage.setItem("freya.displayName", res.displayName || who);
+      localStorage.setItem("freya.role", role);
+      localStorage.setItem("freya.authMethod", "admin");
       setStudioToken(tok);
-      setSessionUser(who);
+      setSessionUser(res.displayName || who);
+      setSessionRole(role);
       setLoginPass("");
       setShowLogin(false);
       setAuthCta("");
       setSavedMsg(res.note || "Signed in.");
       if (!readGuidelinesAck()) setGuidelinesAcked(false);
       await refresh();
+      await loadWorkspaceFromServer();
     } catch (err) {
       setLoginError(err.message || "Sign-in failed");
     } finally {
@@ -4012,28 +4039,194 @@ export default function App() {
     // No sticky status under the prompt — Guidelines tab still shows “Acknowledged”.
   };
 
-  const signOut = () => {
+  const signOut = async () => {
+    const method = localStorage.getItem("freya.authMethod");
+    const tok = localStorage.getItem("freya.apiToken");
+    try {
+      if (tok && !mock) {
+        await api("/v1/auth/logout", { method: "POST", body: "{}" });
+      }
+    } catch {
+      /* still clear local session */
+    }
     localStorage.removeItem("freya.apiToken");
     localStorage.removeItem("freya.username");
     localStorage.removeItem("freya.displayName");
+    localStorage.removeItem("freya.role");
+    localStorage.removeItem("freya.authMethod");
     setStudioToken("");
     setSessionUser("");
+    setSessionRole("");
+    setOpenrouterKey("");
+    setCivitaiKey("");
     setModelsCatalogReady(false);
     setAgentModels(PLACEHOLDER_AGENT_MODELS);
     setImageModels(PLACEHOLDER_IMAGE_MODELS);
     setRouterModels(PLACEHOLDER_ROUTER_MODELS);
     setShowLogin(true);
     setAuthCta(AUTH_SIGN_IN_HINT);
-    setSavedMsg("Signed out.");
+    setSavedMsg("");
+    setTab("agent");
+    // Authentik SSO: end IdP session then land back on Freya login.
+    if (!mock && method === "sso") {
+      const rd = encodeURIComponent(`${window.location.origin}/`);
+      window.location.assign(`${AUTHENTIK_SIGN_OUT}?rd=${rd}`);
+      return;
+    }
   };
 
-  /** Clear studio bearer, then end Authentik ForwardAuth session when not in mock. */
   const ssoSignOut = () => {
-    signOut();
-    if (mock) return;
-    const rd = encodeURIComponent(`${window.location.origin}/`);
-    window.location.assign(`${AUTHENTIK_SIGN_OUT}?rd=${rd}`);
+    void signOut();
   };
+
+  const userAuthEnabled = Boolean(authStatus?.authRequired);
+  const isAdmin =
+    !userAuthEnabled ||
+    String(sessionRole || "").toLowerCase() === "admin" ||
+    mock;
+
+  const visibleTabs = STUDIO_TABS.filter((t) => {
+    if (!userAuthEnabled || isAdmin) {
+      // Admin tab only when user auth is on.
+      if (t === "admin") return userAuthEnabled && isAdmin;
+      return true;
+    }
+    return !ADMIN_ONLY_TABS.has(t);
+  });
+
+  const loadWorkspaceFromServer = async () => {
+    if (mock || !hasBrowserBearer()) return;
+    try {
+      const me = await api("/v1/auth/me");
+      if (me?.username) {
+        setSessionUser(me.displayName || me.username);
+        setSessionRole(me.role || "");
+        localStorage.setItem("freya.username", me.username);
+        localStorage.setItem("freya.displayName", me.displayName || me.username);
+        localStorage.setItem("freya.role", me.role || "");
+      }
+      const ws = await api("/v1/me/workspace");
+      if (ws?.guidelinesAck) {
+        persistGuidelinesAck();
+        setGuidelinesAcked(true);
+      }
+      if (Array.isArray(ws?.favorites) && ws.favorites.length) {
+        setFavorites(dedupeFavoriteAssets(ws.favorites));
+      }
+      if (Array.isArray(ws?.imageFavorites) && ws.imageFavorites.length) {
+        setImageFavorites(ws.imageFavorites);
+      }
+      if (ws?.automationMode && AUTOMATION_MODES.includes(ws.automationMode)) {
+        setAutomationMode(ws.automationMode);
+      }
+      if (ws?.generateBackend === "local" || ws?.generateBackend === "cloud") {
+        setGenerateBackend(ws.generateBackend);
+      }
+      if (ws?.sessions && Array.isArray(ws.sessions) && ws.sessions.length) {
+        const list = ws.sessions.map((entry) => {
+          if (entry?.session) {
+            return {
+              ...entry,
+              id: entry.id || makeSessionId(),
+              title: entry.title || "Session",
+              archived: Boolean(entry.archived),
+              session: normalizeSession(entry.session),
+            };
+          }
+          return {
+            id: entry?.id || makeSessionId(),
+            title: entry?.title || "Session",
+            archived: Boolean(entry?.archived),
+            session: normalizeSession(entry),
+          };
+        });
+        const activeId =
+          ws.activeSessionId && list.some((s) => s.id === ws.activeSessionId)
+            ? ws.activeSessionId
+            : list[0].id;
+        setSessions(list);
+        setActiveSessionId(activeId);
+        persistSessionsStore(activeId, list);
+      }
+      if (ws?.studio) {
+        applyStudioFromSettings({ studio: ws.studio });
+      }
+    } catch {
+      /* first login / older API */
+    }
+  };
+
+  const scheduleWorkspaceSave = () => {
+    if (mock || !userAuthEnabled || !hasBrowserBearer()) return;
+    if (workspaceSaveTimerRef.current) clearTimeout(workspaceSaveTimerRef.current);
+    workspaceSaveTimerRef.current = setTimeout(async () => {
+      workspaceSaveTimerRef.current = null;
+      try {
+        await api("/v1/me/workspace", {
+          method: "PUT",
+          body: JSON.stringify({
+            activeSessionId,
+            sessions,
+            favorites,
+            imageFavorites,
+            studio: {
+              generateBackend,
+              videoModel,
+              automationMode,
+              favorites,
+              pinnedLoras: session?.pinnedLoras || [],
+              generation: genMetaRef.current || {},
+            },
+            guidelinesAck: guidelinesAcked,
+            automationMode,
+            generateBackend,
+          }),
+        });
+      } catch {
+        /* non-fatal */
+      }
+    }, 800);
+  };
+
+  useEffect(() => {
+    if (userAuthEnabled && !isAdmin && ADMIN_ONLY_TABS.has(tab)) {
+      setTab("agent");
+    }
+  }, [userAuthEnabled, isAdmin, tab]);
+
+  useEffect(() => {
+    scheduleWorkspaceSave();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    userAuthEnabled,
+    activeSessionId,
+    sessions,
+    favorites,
+    imageFavorites,
+    automationMode,
+    generateBackend,
+    guidelinesAcked,
+    session?.pinnedLoras,
+  ]);
+
+  const refreshAdminUsers = async () => {
+    if (!isAdmin || mock) return;
+    setAdminUsersBusy(true);
+    setAdminUsersErr("");
+    try {
+      const res = await api("/v1/admin/users");
+      setAdminUsers(Array.isArray(res?.users) ? res.users : []);
+    } catch (e) {
+      setAdminUsersErr(e.message || "Failed to load users");
+    } finally {
+      setAdminUsersBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (tab === "admin" && isAdmin) void refreshAdminUsers();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, isAdmin]);
 
   const isFavorite = (item) => favorites.some((f) => favoriteAssetsMatch(f, item));
 
@@ -7709,7 +7902,7 @@ export default function App() {
             <span className="sr-only">{theme === "dark" ? "Light" : "Dark"}</span>
           </button>
           {mock && <span className="topbar-mock">mock</span>}
-          {settings && (
+          {settings && isAdmin && (
             <span className="tabs-status" title="Worker is optional — needed for LoRA installs and local/custom generation">
               <span className={`status-dot ${settings.openRouterConfigured ? "on" : ""}`} />
               OpenRouter
@@ -7734,7 +7927,6 @@ export default function App() {
               </button>
             </span>
           )}
-          <span className="topbar-mode">{AUTOMATION_LABELS[automationMode]}</span>
           {signedIn && (
             <div className="topbar-user" title={topbarUserLabel || "Signed in"}>
               <span className="topbar-user-avatar" aria-hidden="true">
@@ -7749,7 +7941,6 @@ export default function App() {
                 aria-label="Sign out"
               >
                 <IconLogout />
-                <span>Logout</span>
               </button>
             </div>
           )}
@@ -8596,7 +8787,7 @@ export default function App() {
       )}
 
       <nav className="tabs" aria-label="Studio sections">
-        {STUDIO_TABS.map((t) => (
+        {visibleTabs.map((t) => (
           <button
             key={t}
             className={tab === t ? "active" : "ghost"}
@@ -9246,7 +9437,7 @@ export default function App() {
         </div>
       )}
 
-      {tab === "worker" && (
+      {tab === "worker" && isAdmin && (
         <section className="panel settings worker-tab" aria-label="Diffusion worker">
           <div className="worker-layout">
             <aside className="worker-setup-panel" aria-label="Setup and connect">
@@ -9803,7 +9994,7 @@ export default function App() {
         </section>
       )}
 
-      {tab === "settings" && (
+      {tab === "settings" && isAdmin && (
         <section className="panel settings">
           <aside className="settings-disclaimer" role="note">
             You are liable for what you generate.{" "}
@@ -10022,7 +10213,75 @@ export default function App() {
         </section>
       )}
 
-      {tab === "models" && (
+      {tab === "admin" && isAdmin && userAuthEnabled && (
+        <section className="panel settings" aria-label="Admin users">
+          <div className="settings-block">
+            <div className="settings-block-head">
+              <strong>Users</strong>
+              <button type="button" className="ghost" disabled={adminUsersBusy} onClick={refreshAdminUsers}>
+                Refresh
+              </button>
+            </div>
+            <p className="hint">
+              Authentik SSO creates users on first login. <code>lee</code> and <code>admin</code> are
+              bootstrap admins. Admins manage models, worker, and API keys under Settings.
+            </p>
+            {adminUsersErr && <p className="err">{adminUsersErr}</p>}
+            {adminUsersBusy && <p className="hint">Loading…</p>}
+            <ul className="admin-user-list">
+              {adminUsers.map((u) => (
+                <li key={u.username} className="admin-user-row">
+                  <span className="admin-user-name">
+                    {u.displayName || u.username}
+                    <span className="hint"> @{u.username}</span>
+                  </span>
+                  <select
+                    value={u.role || "user"}
+                    aria-label={`Role for ${u.username}`}
+                    onChange={async (e) => {
+                      const role = e.target.value;
+                      try {
+                        await api(`/v1/admin/users/${encodeURIComponent(u.username)}`, {
+                          method: "PATCH",
+                          body: JSON.stringify({ role }),
+                        });
+                        await refreshAdminUsers();
+                      } catch (err) {
+                        setAdminUsersErr(err.message || "Role update failed");
+                      }
+                    }}
+                  >
+                    <option value="user">user</option>
+                    <option value="admin">admin</option>
+                  </select>
+                  {u.username !== "lee" && u.username !== "admin" ? (
+                    <button
+                      type="button"
+                      className="ghost danger-ghost"
+                      onClick={async () => {
+                        try {
+                          await api(`/v1/admin/users/${encodeURIComponent(u.username)}`, {
+                            method: "DELETE",
+                          });
+                          await refreshAdminUsers();
+                        } catch (err) {
+                          setAdminUsersErr(err.message || "Delete failed");
+                        }
+                      }}
+                    >
+                      Remove
+                    </button>
+                  ) : (
+                    <span className="hint">bootstrap</span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        </section>
+      )}
+
+      {tab === "models" && isAdmin && (
         <section className="panel settings" aria-label="Models">
           <div className="settings-block" aria-label="Composer defaults">
             <div className="settings-block-head">

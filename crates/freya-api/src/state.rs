@@ -4,6 +4,7 @@ use crate::gallery::Gallery;
 use crate::openrouter::OpenRouterClient;
 use crate::prefs::{AlignmentPrefs, AutoFallbacksPrefs, PrivacyPrefs};
 use crate::studio::StudioPrefs;
+use crate::users::UserStore;
 use crate::worker::DiffusionWorkerClient;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -19,6 +20,7 @@ pub struct AppState {
     pub openrouter: Arc<RwLock<OpenRouterClient>>,
     pub civitai: Arc<RwLock<CivitaiClient>>,
     pub worker: Arc<RwLock<Option<DiffusionWorkerClient>>>,
+    pub users: Arc<UserStore>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -76,6 +78,12 @@ impl AppState {
                 .with_token(cfg.worker_token.clone())
         });
         let packs_dir = cfg.packs_dir.clone();
+        let users_dir = if cfg.users_dir.trim().is_empty() {
+            crate::users::default_users_dir(&cfg.secrets_file)
+        } else {
+            PathBuf::from(cfg.users_dir.trim())
+        };
+        let users = UserStore::open(users_dir).await?;
         let state = Self {
             config: Arc::new(RwLock::new(cfg)),
             gallery,
@@ -83,6 +91,7 @@ impl AppState {
             openrouter: Arc::new(RwLock::new(openrouter)),
             civitai: Arc::new(RwLock::new(civitai)),
             worker: Arc::new(RwLock::new(worker)),
+            users: Arc::new(users),
         };
         state.load_secrets_file().await?;
         state.migrate_legacy_upstream_auto().await?;

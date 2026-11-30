@@ -15,6 +15,7 @@ mod routes;
 mod state;
 mod studio;
 mod styles;
+mod users;
 mod worker;
 mod worker_ctl;
 
@@ -31,6 +32,7 @@ use state::AppState;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
+use users::{AuthKind, AuthUser};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -116,6 +118,20 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/v1/metrics/openrouter", get(routes::openrouter_metrics))
         .route("/v1/auth/token", post(routes::auth_token_create))
+        .route("/v1/auth/me", get(routes::auth_me))
+        .route("/v1/auth/logout", post(routes::auth_logout))
+        .route(
+            "/v1/me/workspace",
+            get(routes::workspace_get).put(routes::workspace_put),
+        )
+        .route(
+            "/v1/admin/users",
+            get(routes::admin_users_list).post(routes::admin_users_upsert),
+        )
+        .route(
+            "/v1/admin/users/{username}",
+            axum::routing::delete(routes::admin_users_delete).patch(routes::admin_users_patch),
+        )
         .route("/v1/worker/stats", get(routes::worker_stats))
         .route("/v1/worker/start", post(routes::worker_start))
         .route("/v1/worker/stop", post(routes::worker_stop))
@@ -195,11 +211,10 @@ fn build_cors(cfg: &Config) -> CorsLayer {
 
 /// When API bearer and/or admin password is set, require auth on `/v1` methods
 /// except OPTIONS (CORS) and gallery image GETs (`<img src>` cannot send Authorization).
-/// Accepts `Authorization: Bearer <api-token>` or HTTP Basic (`admin` + admin-password),
-/// matching game-operator Server Manager basic auth as a fallback.
+/// Accepts machine `Bearer` token, human session bearer (`s_…`), or HTTP Basic admin.
 async fn require_api_token(
     axum::extract::State(state): axum::extract::State<AppState>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
     let method = req.method().clone();
@@ -223,7 +238,9 @@ async fn require_api_token(
         )
     };
     if !auth_required {
-        return Ok(next.run(req).await);
+        let user = AuthUser::open_dev();
+        req.extensions_mut().insert(user.clone());
+        return Ok(users::CURRENT_USER.scope(user, next.run(req)).await);
     }
 
     let auth = req
@@ -232,11 +249,26 @@ async fn require_api_token(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
 
-    if !api_token.is_empty() {
-        if let Some(t) = auth.strip_prefix("Bearer ") {
-            if const_eq(t.trim(), &api_token) {
-                return Ok(next.run(req).await);
-            }
+    if let Some(t) = auth.strip_prefix("Bearer ") {
+        let tok = t.trim();
+        if !api_token.is_empty() && const_eq(tok, &api_token) {
+            let expect_user = if admin_user.is_empty() {
+                "admin".to_string()
+            } else {
+                admin_user
+            };
+            let user = AuthUser {
+                username: expect_user.clone(),
+                role: users::ROLE_ADMIN.into(),
+                display_name: expect_user,
+                kind: AuthKind::Machine,
+            };
+            req.extensions_mut().insert(user.clone());
+            return Ok(users::CURRENT_USER.scope(user, next.run(req)).await);
+        }
+        if let Some(session_user) = state.users.resolve_session(tok).await {
+            req.extensions_mut().insert(session_user.clone());
+            return Ok(users::CURRENT_USER.scope(session_user, next.run(req)).await);
         }
     }
 
@@ -248,7 +280,14 @@ async fn require_api_token(
                 admin_user.as_str()
             };
             if const_eq(&user, expect_user) && const_eq(&pass, &admin_password) {
-                return Ok(next.run(req).await);
+                let auth_user = AuthUser {
+                    username: expect_user.to_string(),
+                    role: users::ROLE_ADMIN.into(),
+                    display_name: expect_user.to_string(),
+                    kind: AuthKind::Machine,
+                };
+                req.extensions_mut().insert(auth_user.clone());
+                return Ok(users::CURRENT_USER.scope(auth_user, next.run(req)).await);
             }
         }
     }
