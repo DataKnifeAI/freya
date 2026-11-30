@@ -33,4 +33,17 @@ BYO: set `generateAdminSecrets: false` and `adminCredentialsSecretRef.name`, plu
 - **Stoat** (`stoat.dataknife.net`) is self-hosted chat (stoat-operator). Its **admin panel** already uses Authentik OIDC (`authentikId` / `authentikSecret` / `authentikIssuer` Secret) — not Traefik forward-auth on the chat UI itself.
 - **Next Freya SSO step** (not implemented here): Authentik OAuth2/OIDC app for `freya.dataknife.net`, CRD fields `spec.oidc.secretRef` + issuer/client, API routes `/v1/auth/oidc/start|callback`, UI “Sign in with Authentik”. Keep admin password + machine bearer as fallback (same split as Stoat admin SSO vs game-operator basic).
 
-Do not invent a Freya-only IdP flow; follow Stoat-admin’s Authentik OIDC provider pattern when SSO lands.
+**Login page first (lab today):** Freya’s UI is public. The sign-in dialog offers **Sign in with Authentik** (outpost start → `GET /v1/auth/sso`) or **Admin** username/password (`POST /v1/auth/login`). ForwardAuth is attached only to `/v1/auth/sso` so Authentik is opt-in, not a gate in front of the chooser. Logout revokes the session, returns to the login page, and (for SSO) hits `/outpost.goauthentik.io/sign_out`.
+
+**When auth is enabled** (`FREYA_API_TOKEN` / admin password):
+
+| Piece | Behavior |
+|-------|----------|
+| Session | Per-user bearer (`s_…`); machine API token stays for MCP/workers |
+| Workspace | Chat sessions, favorites, studio prefs → `FREYA_USERS_DIR/workspaces/<user>.json` |
+| Gallery | New artifacts tagged `owner`; users see own (+ legacy unowned); admins see all |
+| Roles | `lee` + `admin` bootstrap as **admin**; others default **user**. Admin tab manages roles |
+| Admin-only UI | Models, Worker, Settings, Admin — hidden from normal users |
+| API keys | OpenRouter / Civitai / HF stay in `FREYA_SECRETS_FILE` (server); not kept in the browser after save |
+
+Native Freya OIDC (`spec.oidc` + `/v1/auth/oidc/*`) can still replace the ForwardAuth exchange later — follow Stoat-admin’s Authentik OIDC provider pattern when that lands.
