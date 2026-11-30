@@ -1,8 +1,11 @@
-# syntax=docker/dockerfile:1.7
-#
 # Shared builder compiles all Freya binaries once. Final stages only copy one
 # binary. With BuildKit registry cache (GitLab CI), packaging targets after the
 # first rebuild are near-instant because the builder layer is reused.
+#
+# Do NOT add a `# syntax=docker/dockerfile:…` line: under GitLab's
+# moby/buildkit:rootless + nested rootlesskit buildkitd, the external
+# dockerfile frontend fails immediately with "failed to solve: exit code: 1"
+# pointing at that directive (moby/buildkit#4073 / #4556).
 
 FROM rust:1.88-bookworm AS chef
 WORKDIR /src
