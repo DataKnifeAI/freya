@@ -232,13 +232,6 @@ const CIVITAI_SEARCH_SORTS = [
   { id: "Highest Rated", label: "Highest Rated" },
   { id: "Newest", label: "Newest" },
 ];
-const CIVITAI_SEARCH_PERIODS = [
-  { id: "AllTime", label: "All time" },
-  { id: "Year", label: "Year" },
-  { id: "Month", label: "Month" },
-  { id: "Week", label: "Week" },
-  { id: "Day", label: "Day" },
-];
 /** Page size for Agent → Search infinite scroll (cap is freya.civitaiSearchLimit). */
 const CIVITAI_SEARCH_PAGE_SIZE = 20;
 const CIVITAI_SEARCH_LIMIT_KEY = "freya.civitaiSearchLimit";
@@ -1546,10 +1539,23 @@ function dedupeFavoriteAssets(list) {
 function modelPageIsNsfw(item, version) {
   if (!item && !version) return false;
   if (item?.nsfw === true || version?.nsfw === true) return true;
-  return [item?.nsfwLevel, version?.nsfwLevel].some((level) => {
-    const n = Number(level);
-    return Number.isFinite(n) && n > 1;
-  });
+  if (
+    [item?.nsfwLevel, version?.nsfwLevel].some((level) => {
+      const n = Number(level);
+      return Number.isFinite(n) && n > 1;
+    })
+  ) {
+    return true;
+  }
+  // Favorites/Installed often lack nsfw flags — honor a stored .red page URL.
+  const raw = item?.civitaiUrl;
+  if (!raw) return false;
+  try {
+    const host = new URL(String(raw)).hostname.toLowerCase();
+    return host === "civitai.red" || host.endsWith(".civitai.red");
+  } catch {
+    return false;
+  }
 }
 
 /** Model page URL, including modelVersionId when we have a version id. */
@@ -1558,7 +1564,7 @@ function civitaiModelPageUrl(item, versionId) {
   const id = resolveCivitaiModelId(item);
   const vid = versionId ?? item.versionId ?? item.modelVersionId;
   const hasVid = vid != null && vid !== "" && Number(vid) > 0;
-  const nsfw = modelPageIsNsfw(item);
+  const nsfw = modelPageIsNsfw(item, versionId ? { id: versionId } : null);
   const host = nsfw ? "https://civitai.red" : "https://civitai.com";
   if (id == null) {
     const raw = item.civitaiUrl;
@@ -2109,13 +2115,6 @@ const IconRemix = () => (
     <path d="M14 4l4 4-8 8H6v-4l8-8z" />
   </Svg>
 );
-/** Open gallery / image detail without selecting via the thumbnail. */
-const IconExpand = () => (
-  <Svg>
-    <path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5" />
-  </Svg>
-);
-
 /** Civitai subnav: worded labels; Downloads stays right-aligned. */
 const CIVITAI_SUBNAV = [
   { id: "search", label: "Search" },
@@ -2196,8 +2195,42 @@ function groupInstalledAssets(assets) {
 
 function assetAuthor(item) {
   return String(
-    item?.creator || item?.username || item?.user?.username || item?.user || "",
+    item?.creator ||
+      item?.username ||
+      item?.user?.username ||
+      item?.user ||
+      item?.author ||
+      "",
   ).trim();
+}
+
+function assetTags(item) {
+  const words = [
+    ...(Array.isArray(item?.trainedWords) ? item.trainedWords : []),
+    ...(Array.isArray(item?.tags) ? item.tags : []),
+    item?.triggerWord,
+  ];
+  return [
+    ...new Set(
+      words
+        .map((s) => String(s || "").trim())
+        .filter(Boolean),
+    ),
+  ];
+}
+
+function assetModelLabel(item) {
+  return String(item?.name || item?.modelName || item?.prompt || "").trim();
+}
+
+function assetTypeLabel(item) {
+  if (item?.kind === "community-image") return "Images";
+  return favoriteTypeId(item) || item?.modelType || item?.kind || "Other";
+}
+
+function assetReviewCount(item) {
+  const n = Number(item?.stats?.thumbsUpCount ?? item?.thumbsUp ?? item?.thumbsUpCount);
+  return Number.isFinite(n) ? n : null;
 }
 
 function assetSearchHaystack(item) {
@@ -2247,61 +2280,106 @@ function assetDownloadCount(item) {
 
 const LIBRARY_GROUP_OPTIONS = [
   { id: "none", label: "No grouping" },
-  { id: "type", label: "Type" },
   { id: "author", label: "Author" },
-  { id: "base", label: "Base model" },
+  { id: "model", label: "Model" },
+  { id: "type", label: "Type" },
 ];
+
+const LIBRARY_SORT_OPTIONS = [
+  { id: "date", label: "Date" },
+  { id: "author", label: "Author" },
+  { id: "model", label: "Model" },
+  { id: "type", label: "Type" },
+  { id: "downloads", label: "Downloads" },
+  { id: "reviews", label: "Reviews" },
+];
+
+function normalizeFilterList(raw) {
+  if (Array.isArray(raw)) return raw.map((s) => String(s).trim()).filter(Boolean);
+  const s = String(raw || "").trim();
+  return s && s !== "all" ? [s] : [];
+}
 
 function filterSortLibraryItems(
   items,
-  { query = "", type = "all", author = "", sort = "recent", mode = "favorites" } = {},
+  {
+    query = "",
+    types = [],
+    authors = [],
+    tags = [],
+    models = [],
+    /** @deprecated use authors */
+    author = "",
+    /** @deprecated use types */
+    type = "all",
+    sort = "date",
+    mode = "favorites",
+  } = {},
 ) {
   const q = String(query || "").trim().toLowerCase();
-  const authorQ = String(author || "").trim().toLowerCase();
+  const typeList = normalizeFilterList(types.length ? types : type);
+  const authorList = normalizeFilterList(authors.length ? authors : author).map((s) =>
+    s.toLowerCase(),
+  );
+  const tagList = normalizeFilterList(tags).map((s) => s.toLowerCase());
+  const modelList = normalizeFilterList(models).map((s) => s.toLowerCase());
   let out = (items || []).slice();
-  if (type && type !== "all") {
-    if (mode === "favorites") {
-      if (type === "Images") {
-        out = out.filter((item) => item?.kind === "community-image");
-      } else {
-        out = out.filter(
-          (item) => item?.kind !== "community-image" && favoriteTypeId(item) === type,
+  if (typeList.length) {
+    out = out.filter((item) => {
+      const label = assetTypeLabel(item);
+      if (mode === "installed") {
+        return typeList.some(
+          (t) => installedSectionId(item) === t || label === t || item?.modelType === t,
         );
       }
-    } else if (mode === "search") {
-      out = out.filter((item) => favoriteTypeId(item) === type || item?.modelType === type);
-    } else {
-      out = out.filter((item) => installedSectionId(item) === type);
-    }
+      return typeList.some((t) => label === t || item?.modelType === t || favoriteTypeId(item) === t);
+    });
   }
-  if (authorQ) {
-    out = out.filter((item) => assetAuthor(item).toLowerCase().includes(authorQ));
+  if (authorList.length) {
+    out = out.filter((item) => {
+      const a = assetAuthor(item).toLowerCase();
+      return a && authorList.some((want) => a === want || a.includes(want));
+    });
+  }
+  if (tagList.length) {
+    out = out.filter((item) => {
+      const have = assetTags(item).map((t) => t.toLowerCase());
+      return tagList.some((want) => have.some((t) => t === want || t.includes(want)));
+    });
+  }
+  if (modelList.length) {
+    out = out.filter((item) => {
+      const m = assetModelLabel(item).toLowerCase();
+      return m && modelList.some((want) => m === want || m.includes(want));
+    });
   }
   if (q) out = out.filter((item) => assetSearchHaystack(item).includes(q));
   const nameCmp = (a, b) =>
-    String(a?.name || a?.modelName || a?.prompt || "").localeCompare(
-      String(b?.name || b?.modelName || b?.prompt || ""),
-      undefined,
-      { sensitivity: "base" },
-    );
+    assetModelLabel(a).localeCompare(assetModelLabel(b), undefined, { sensitivity: "base" });
   const authorCmp = (a, b) =>
     assetAuthor(a).localeCompare(assetAuthor(b), undefined, { sensitivity: "base" }) || nameCmp(a, b);
-  if (sort === "name") {
+  const typeCmp = (a, b) =>
+    assetTypeLabel(a).localeCompare(assetTypeLabel(b), undefined, { sensitivity: "base" }) ||
+    nameCmp(a, b);
+  const numDesc = (da, db, fallback) => {
+    const hasA = da != null;
+    const hasB = db != null;
+    if (hasA && hasB && da !== db) return db - da;
+    if (hasA !== hasB) return hasA ? -1 : 1;
+    return fallback();
+  };
+  const sortKey = sort === "name" || sort === "recent" ? (sort === "name" ? "model" : "date") : sort;
+  if (sortKey === "model") {
     out.sort(nameCmp);
-  } else if (sort === "author") {
+  } else if (sortKey === "author") {
     out.sort(authorCmp);
-  } else if (sort === "downloads") {
-    out.sort((a, b) => {
-      const da = assetDownloadCount(a);
-      const db = assetDownloadCount(b);
-      const hasA = da != null;
-      const hasB = db != null;
-      if (hasA && hasB && da !== db) return db - da;
-      if (hasA !== hasB) return hasA ? -1 : 1;
-      return nameCmp(a, b);
-    });
+  } else if (sortKey === "type") {
+    out.sort(typeCmp);
+  } else if (sortKey === "downloads") {
+    out.sort((a, b) => numDesc(assetDownloadCount(a), assetDownloadCount(b), () => nameCmp(a, b)));
+  } else if (sortKey === "reviews") {
+    out.sort((a, b) => numDesc(assetReviewCount(a), assetReviewCount(b), () => nameCmp(a, b)));
   } else {
-    // recently added — favoritedAt / worker installedAt (mtime) / updatedAt
     out.sort((a, b) => {
       const ta = assetRecencyMs(a);
       const tb = assetRecencyMs(b);
@@ -2316,12 +2394,14 @@ function libraryGroupKey(item, groupBy) {
   if (groupBy === "author") {
     return assetAuthor(item) || "Unknown author";
   }
-  if (groupBy === "base") {
-    return String(item?.baseModel || "").trim() || "Unknown base";
+  if (groupBy === "model") {
+    return assetModelLabel(item) || "Unknown model";
   }
   if (groupBy === "type") {
-    if (item?.kind === "community-image") return "Images";
-    return favoriteTypeId(item) || item?.modelType || item?.kind || "Other";
+    return assetTypeLabel(item);
+  }
+  if (groupBy === "base") {
+    return String(item?.baseModel || "").trim() || "Unknown base";
   }
   return "all";
 }
@@ -2339,6 +2419,199 @@ function groupLibraryItems(items, groupBy = "none") {
   return [...buckets.entries()]
     .sort(([a], [b]) => a.localeCompare(b, undefined, { sensitivity: "base" }))
     .map(([title, groupItems]) => ({ id: title, title, items: groupItems }));
+}
+
+function uniqueSortedLabels(values) {
+  return [
+    ...new Set(
+      (values || [])
+        .map((s) => String(s || "").trim())
+        .filter(Boolean),
+    ),
+  ].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+}
+
+function libraryOptionLists(items, query = "") {
+  const q = String(query || "").trim().toLowerCase();
+  // Free-text narrows the item pool first; dropdowns then list authors/tags/types/models
+  // from that pool (so API queries like "portrait lora" still yield useful options).
+  const pool = q
+    ? (items || []).filter((item) => assetSearchHaystack(item).includes(q))
+    : items || [];
+  const authors = [];
+  const tags = [];
+  const types = [];
+  const models = [];
+  for (const item of pool) {
+    const a = assetAuthor(item);
+    if (a) authors.push(a);
+    types.push(assetTypeLabel(item));
+    const m = assetModelLabel(item);
+    if (m) models.push(m);
+    for (const t of assetTags(item)) tags.push(t);
+  }
+  return {
+    authors: uniqueSortedLabels(authors),
+    tags: uniqueSortedLabels(tags),
+    types: uniqueSortedLabels(types),
+    models: uniqueSortedLabels(models),
+  };
+}
+
+/** Shared Search / Favorites / Installed control bar. */
+function LibraryFilterBar({
+  query,
+  onQueryChange,
+  queryPlaceholder = "Search…",
+  onQuerySubmit,
+  authors,
+  tags,
+  types,
+  models,
+  selectedAuthors,
+  selectedTags,
+  selectedTypes,
+  selectedModels,
+  onAuthorsChange,
+  onTagsChange,
+  onTypesChange,
+  onModelsChange,
+  sort,
+  onSortChange,
+  groupBy,
+  onGroupByChange,
+  trailing = null,
+}) {
+  return (
+    <div className="row library-toolbar library-filter-bar">
+      <input
+        style={{ flex: 1, minWidth: "10rem" }}
+        type="search"
+        value={query}
+        onChange={(e) => onQueryChange(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && onQuerySubmit) {
+            e.preventDefault();
+            onQuerySubmit();
+          }
+        }}
+        placeholder={queryPlaceholder}
+        aria-label={queryPlaceholder}
+      />
+      <MultiSelectDropdown
+        label="Author"
+        ariaLabel="Filter by author"
+        options={authors}
+        selected={selectedAuthors}
+        onChange={onAuthorsChange}
+      />
+      <MultiSelectDropdown
+        label="Tag"
+        ariaLabel="Filter by tag"
+        options={tags}
+        selected={selectedTags}
+        onChange={onTagsChange}
+      />
+      <MultiSelectDropdown
+        label="Type"
+        ariaLabel="Filter by type"
+        options={types}
+        selected={selectedTypes}
+        onChange={onTypesChange}
+      />
+      <MultiSelectDropdown
+        label="Model"
+        ariaLabel="Filter by model"
+        options={models}
+        selected={selectedModels}
+        onChange={onModelsChange}
+      />
+      <select aria-label="Sort by" value={sort} onChange={(e) => onSortChange(e.target.value)}>
+        {LIBRARY_SORT_OPTIONS.map((opt) => (
+          <option key={opt.id} value={opt.id}>
+            {opt.label}
+          </option>
+        ))}
+      </select>
+      <select
+        aria-label="Group by"
+        value={groupBy}
+        onChange={(e) => onGroupByChange(e.target.value)}
+      >
+        {LIBRARY_GROUP_OPTIONS.map((opt) => (
+          <option key={opt.id} value={opt.id}>
+            {opt.label}
+          </option>
+        ))}
+      </select>
+      {trailing}
+    </div>
+  );
+}
+
+function MultiSelectDropdown({ label, options, selected, onChange, ariaLabel }) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef(null);
+  const selectedSet = new Set(selected || []);
+  useEffect(() => {
+    if (!open) return undefined;
+    const onDoc = (e) => {
+      if (rootRef.current && !rootRef.current.contains(e.target)) setOpen(false);
+    };
+    document.addEventListener("mousedown", onDoc);
+    return () => document.removeEventListener("mousedown", onDoc);
+  }, [open]);
+  const count = selectedSet.size;
+  return (
+    <div className="library-ms" ref={rootRef}>
+      <button
+        type="button"
+        className={`ghost library-ms-trigger${count ? " is-on" : ""}`}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-label={ariaLabel || label}
+        onClick={() => setOpen((v) => !v)}
+      >
+        {label}
+        {count ? ` (${count})` : ""}
+      </button>
+      {open ? (
+        <div className="library-ms-menu" role="listbox" aria-multiselectable="true">
+          {!options.length ? (
+            <p className="hint library-ms-empty">No options</p>
+          ) : (
+            options.map((opt) => {
+              const on = selectedSet.has(opt);
+              return (
+                <label key={opt} className="library-ms-option">
+                  <input
+                    type="checkbox"
+                    checked={on}
+                    onChange={() => {
+                      const next = on
+                        ? (selected || []).filter((s) => s !== opt)
+                        : [...(selected || []), opt];
+                      onChange(next);
+                    }}
+                  />
+                  <span>{opt}</span>
+                </label>
+              );
+            })
+          )}
+          {count ? (
+            <button
+              type="button"
+              className="ghost library-ms-clear"
+              onClick={() => onChange([])}
+            >
+              Clear
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 const CIVITAI_THUMB_CACHE_KEY = "freya.civitaiThumbCache";
@@ -3540,7 +3813,6 @@ export default function App() {
     CIVITAI_SEARCH_TYPES.split(","),
   );
   const [civitaiSearchSort, setCivitaiSearchSort] = useState("Most Downloaded");
-  const [civitaiSearchPeriod, setCivitaiSearchPeriod] = useState("AllTime");
   const [civitaiSearchBase, setCivitaiSearchBase] = useState("");
   const [civitaiSearchLimit, setCivitaiSearchLimit] = useState(readCivitaiSearchLimit);
   const [civitaiSearchMore, setCivitaiSearchMore] = useState(false);
@@ -3554,19 +3826,27 @@ export default function App() {
   const enrichTimerRef = useRef(null);
   const lastSucceededJobIdsRef = useRef(new Set());
   const [civitaiItems, setCivitaiItems] = useState([]);
+  const [searchQueryLocal, setSearchQueryLocal] = useState("");
+  const [searchAuthors, setSearchAuthors] = useState([]);
+  const [searchTags, setSearchTags] = useState([]);
+  const [searchTypesFilter, setSearchTypesFilter] = useState([]);
+  const [searchModels, setSearchModels] = useState([]);
+  const [searchSortLocal, setSearchSortLocal] = useState("downloads");
+  const [searchGroupBy, setSearchGroupBy] = useState("none");
   const [favoritesQuery, setFavoritesQuery] = useState("");
-  const [favoritesTypeFilter, setFavoritesTypeFilter] = useState("all");
-  const [favoritesSort, setFavoritesSort] = useState("recent");
-  const [favoritesAuthor, setFavoritesAuthor] = useState("");
+  const [favoritesAuthors, setFavoritesAuthors] = useState([]);
+  const [favoritesTags, setFavoritesTags] = useState([]);
+  const [favoritesTypesFilter, setFavoritesTypesFilter] = useState([]);
+  const [favoritesModels, setFavoritesModels] = useState([]);
+  const [favoritesSort, setFavoritesSort] = useState("date");
   const [favoritesGroupBy, setFavoritesGroupBy] = useState("none");
   const [installedQuery, setInstalledQuery] = useState("");
-  const [installedTypeFilter, setInstalledTypeFilter] = useState("all");
-  const [installedSort, setInstalledSort] = useState("recent");
-  const [installedAuthor, setInstalledAuthor] = useState("");
+  const [installedAuthors, setInstalledAuthors] = useState([]);
+  const [installedTags, setInstalledTags] = useState([]);
+  const [installedTypesFilter, setInstalledTypesFilter] = useState([]);
+  const [installedModels, setInstalledModels] = useState([]);
+  const [installedSort, setInstalledSort] = useState("date");
   const [installedGroupBy, setInstalledGroupBy] = useState("type");
-  const [searchAuthor, setSearchAuthor] = useState("");
-  const [searchSortLocal, setSearchSortLocal] = useState("api");
-  const [searchGroupBy, setSearchGroupBy] = useState("none");
   const [civitaiSubview, setCivitaiSubviewState] = useState(readStoredCivitaiSubview);
   /** Agent tab: suggestions table, Meta, or a Civitai library subview (search stays typed). */
   const [agentFocus, setAgentFocus] = useState("suggestions");
@@ -3617,7 +3897,6 @@ export default function App() {
   const [communityInstallId, setCommunityInstallId] = useState(null);
   const [communityMore, setCommunityMore] = useState(false);
   const [communityDetail, setCommunityDetail] = useState(null);
-  const [galleryDetail, setGalleryDetail] = useState(null);
   const [imageFavorites, setImageFavorites] = useState(bootstrapImageFavorites);
   const [favoriteType, setFavoriteType] = useState("LORA");
   const communitySentinelRef = useRef(null);
@@ -3828,7 +4107,10 @@ export default function App() {
     setSuggestedLoras(Array.isArray(entry.suggestedLoras) ? entry.suggestedLoras : []);
     setSuggestNote(entry.suggestNote || "");
     setCivitaiQuery(entry.civitaiQuery || "");
-    if (entry.civitaiQuery) setCivitaiQ(entry.civitaiQuery);
+    if (entry.civitaiQuery) {
+      setCivitaiQ(entry.civitaiQuery);
+      setSearchQueryLocal(entry.civitaiQuery);
+    }
     setResult(entry.result ?? null);
     setBatchResults(Array.isArray(entry.results) ? entry.results : []);
     setModelBrief(entry.modelBrief || "");
@@ -4571,6 +4853,7 @@ export default function App() {
     setFavorites((prev) => {
       const exists = prev.some((f) => favoriteAssetsMatch(f, item));
       const civitaiId = resolveCivitaiModelId(item);
+      const pageUrl = civitaiModelPageUrl(item);
       const next = exists
         ? prev.filter((f) => !favoriteAssetsMatch(f, item))
         : dedupeFavoriteAssets([
@@ -4584,10 +4867,15 @@ export default function App() {
               thumbnailUrl: item.thumbnailUrl,
               triggerWord: item.triggerWord || item.trainedWords?.[0],
               baseModel: item.baseModel,
+              creator: assetAuthor(item) || item.creator || "",
+              nsfw: modelPageIsNsfw(item),
+              nsfwLevel: item.nsfwLevel,
               civitaiUrl:
+                pageUrl ||
                 item.civitaiUrl ||
                 (civitaiId ? `https://civitai.com/models/${civitaiId}` : null),
               trainedWords: item.trainedWords,
+              tags: assetTags(item),
               stats: item.stats || null,
               favoritedAt: new Date().toISOString(),
             },
@@ -4726,6 +5014,38 @@ export default function App() {
           );
         }
         rememberAgentAsset(merged, merged.versionId ?? versionId);
+        // Persist author / NSFW host onto matching favorites so group-by and .com/.red work.
+        setFavorites((prev) => {
+          let changed = false;
+          const next = prev.map((f) => {
+            if (!favoriteAssetsMatch(f, merged)) return f;
+            const creator = assetAuthor(merged) || f.creator || "";
+            const pageUrl = civitaiModelPageUrl(merged) || f.civitaiUrl || null;
+            const nsfw = modelPageIsNsfw(merged);
+            const tags = assetTags(merged);
+            if (
+              f.creator === creator &&
+              f.civitaiUrl === pageUrl &&
+              Boolean(f.nsfw) === Boolean(nsfw)
+            ) {
+              return f;
+            }
+            changed = true;
+            return {
+              ...f,
+              creator,
+              nsfw,
+              nsfwLevel: merged.nsfwLevel ?? f.nsfwLevel,
+              civitaiUrl: pageUrl,
+              tags: tags.length ? tags : f.tags,
+              stats: merged.stats || f.stats || null,
+            };
+          });
+          if (!changed) return prev;
+          writeFavorites(next);
+          void persistStudio({ favorites: next });
+          return next;
+        });
         setCivitaiDetail({
           model: merged,
           related,
@@ -5322,6 +5642,7 @@ export default function App() {
     if (query) {
       setCivitaiQuery(query);
       setCivitaiQ(query);
+      setSearchQueryLocal(query);
     }
 
     if (artifacts.length) {
@@ -6268,7 +6589,10 @@ export default function App() {
     setIdeas([]);
     setSuggestNote(assist.sessionNote || "");
     setCivitaiQuery(assist.civitaiQuery || "");
-    if (assist.civitaiQuery) setCivitaiQ(assist.civitaiQuery);
+    if (assist.civitaiQuery) {
+      setCivitaiQ(assist.civitaiQuery);
+      setSearchQueryLocal(assist.civitaiQuery);
+    }
 
     return {
       goal,
@@ -6765,7 +7089,6 @@ export default function App() {
     civitaiQ.trim(),
     [...civitaiSearchTypes].sort().join(","),
     civitaiSearchSort,
-    civitaiSearchPeriod,
     civitaiSearchBase.trim(),
     civitaiSearchLimit,
   ].join("|");
@@ -6785,7 +7108,6 @@ export default function App() {
         ),
       ].join(",") || CIVITAI_SEARCH_TYPES;
     const sort = opts.sort ?? civitaiSearchSort;
-    const period = opts.period ?? civitaiSearchPeriod;
     const baseModels = String(opts.baseModels ?? civitaiSearchBase).trim();
     const cap = Math.min(
       CIVITAI_SEARCH_LIMIT_MAX,
@@ -6844,7 +7166,6 @@ export default function App() {
       params.set("limit", String(pageLimit));
       params.set("types", types);
       if (sort) params.set("sort", sort);
-      if (period) params.set("period", period);
       if (baseModels) params.set("baseModels", baseModels);
       if (cursor) params.set("cursor", cursor);
       const data = await api(`/v1/civitai/search?${params}`, { signal: ac.signal });
@@ -7179,9 +7500,6 @@ export default function App() {
       );
       setBatchResults((prev) => prev.filter((r) => r.artifactId !== id));
       setResult((prev) => (prev?.artifactId === id ? null : prev));
-      setGalleryDetail((prev) =>
-        prev && (prev.artifactId === id || prev.id === id) ? null : prev,
-      );
       setSession((prev) => ({
         ...prev,
         turns: (prev.turns || []).map((t) => ({
@@ -7256,8 +7574,9 @@ export default function App() {
     const row = layout === "row";
     const canOpenGallery =
       resolveCivitaiModelId(item) != null || Number(item.versionId || item.modelVersionId) > 0;
-    const href = civitaiModelPageUrl(item);
-    const nsfwLink = modelPageIsNsfw(item);
+    const href = civitaiModelPageUrl(item) || item.civitaiUrl || null;
+    const linkTone = href ? civitaiLinkTone(href, item) : "sfw";
+    const nsfwLink = linkTone === "nsfw";
     const linkHost = nsfwLink ? "civitai.red" : "civitai.com";
     const previewItem =
       civitaiMediaFromUrl(thumbUrl, {
@@ -7730,7 +8049,6 @@ export default function App() {
     const asResult = galleryToResult(item) || item;
     setResult(asResult);
     setModelBrief(asResult.enhancedPrompt || "");
-    setGalleryDetail(null);
     setTab("gallery");
     await applyGalleryArtifact(item);
     try {
@@ -7741,7 +8059,7 @@ export default function App() {
     }
   };
 
-  const renderFreyaGalleryActions = (item, { showOpen = false } = {}) => {
+  const renderFreyaGalleryActions = (item) => {
     const id = item?.artifactId || item?.id;
     return (
       <>
@@ -7777,21 +8095,6 @@ export default function App() {
             }}
           >
             <IconTrash />
-          </button>
-        ) : null}
-        {showOpen && id ? (
-          <button
-            type="button"
-            className="ghost icon-btn"
-            title="Open detail"
-            aria-label="Open detail"
-            onClick={(e) => {
-              e.stopPropagation();
-              selectGalleryPreview(item);
-              setGalleryDetail(galleryToResult(item) || item);
-            }}
-          >
-            <IconExpand />
           </button>
         ) : null}
       </>
@@ -9314,7 +9617,6 @@ export default function App() {
                   onClick={() => {
                     setResult(r);
                     setModelBrief(r.enhancedPrompt || "");
-                    setGalleryDetail(r);
                     setTab("gallery");
                   }}
                 >
@@ -9324,6 +9626,23 @@ export default function App() {
               </li>
             ))}
           </ul>
+        </section>
+      )}
+
+      {tab === "gallery" && previewResult && batchResults.length <= 1 && (
+        <section className="salon salon-single" aria-label="Selected image">
+          <div className="salon-head">
+            <span className="t-kind">
+              {previewIsLatest ? "Latest image" : "Selected image"}
+            </span>
+          </div>
+          <figure className="salon-feature">
+            <MediaFigure
+              item={previewResult}
+              src={previewResult.url}
+              alt={previewResult.enhancedPrompt || previewResult.prompt || prompt}
+            />
+          </figure>
         </section>
       )}
 
@@ -9677,90 +9996,71 @@ export default function App() {
               {settings?.civitaiConfigured && !hasWorker() && (
                 <p className="hint">Worker needed to Install — search / favorite / pin work now.</p>
               )}
-              <div className="row civitai-search-row library-toolbar" style={{ marginBottom: "0.65rem" }}>
-                <input
-                  style={{ flex: 1, minWidth: "12rem" }}
-                  value={civitaiQ}
-                  onChange={(e) => setCivitaiQ(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      searchCivitai({ immediate: true });
+              {(() => {
+                const opts = libraryOptionLists(civitaiItems, searchQueryLocal);
+                return (
+                  <LibraryFilterBar
+                    query={searchQueryLocal}
+                    onQueryChange={(v) => {
+                      setSearchQueryLocal(v);
+                      setCivitaiQ(v);
+                    }}
+                    onQuerySubmit={() => searchCivitai({ immediate: true, query: searchQueryLocal })}
+                    queryPlaceholder="Search Civitai…"
+                    authors={opts.authors}
+                    tags={opts.tags}
+                    types={opts.types}
+                    models={opts.models}
+                    selectedAuthors={searchAuthors}
+                    selectedTags={searchTags}
+                    selectedTypes={searchTypesFilter}
+                    selectedModels={searchModels}
+                    onAuthorsChange={setSearchAuthors}
+                    onTagsChange={setSearchTags}
+                    onTypesChange={setSearchTypesFilter}
+                    onModelsChange={setSearchModels}
+                    sort={searchSortLocal}
+                    onSortChange={setSearchSortLocal}
+                    groupBy={searchGroupBy}
+                    onGroupByChange={setSearchGroupBy}
+                    trailing={
+                      <>
+                        <select
+                          aria-label="Civitai API sort"
+                          value={civitaiSearchSort}
+                          onChange={(e) => setCivitaiSearchSort(e.target.value)}
+                        >
+                          {CIVITAI_SEARCH_SORTS.map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          style={{ width: "6.5rem" }}
+                          value={civitaiSearchBase}
+                          onChange={(e) => setCivitaiSearchBase(e.target.value)}
+                          placeholder="Base model"
+                          title="Base model filter"
+                          aria-label="Base model"
+                        />
+                        <button
+                          type="button"
+                          className="primary icon-btn icon-btn-primary"
+                          disabled={busy}
+                          title="Search"
+                          aria-label="Search"
+                          onClick={() =>
+                            searchCivitai({ immediate: true, query: searchQueryLocal })
+                          }
+                        >
+                          <IconSearch />
+                        </button>
+                      </>
                     }
-                  }}
-                  placeholder="Search Civitai…"
-                  aria-label="Search Civitai"
-                />
-                <input
-                  style={{ width: "8rem" }}
-                  value={searchAuthor}
-                  onChange={(e) => setSearchAuthor(e.target.value)}
-                  placeholder="Author"
-                  title="Filter by author"
-                  aria-label="Author filter"
-                />
-                <select
-                  aria-label="Civitai sort"
-                  value={civitaiSearchSort}
-                  onChange={(e) => setCivitaiSearchSort(e.target.value)}
-                >
-                  {CIVITAI_SEARCH_SORTS.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  aria-label="Local sort"
-                  value={searchSortLocal}
-                  onChange={(e) => setSearchSortLocal(e.target.value)}
-                >
-                  <option value="api">API order</option>
-                  <option value="name">Name A–Z</option>
-                  <option value="author">Author A–Z</option>
-                  <option value="downloads">Downloads</option>
-                </select>
-                <select
-                  aria-label="Group by"
-                  value={searchGroupBy}
-                  onChange={(e) => setSearchGroupBy(e.target.value)}
-                >
-                  {LIBRARY_GROUP_OPTIONS.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  aria-label="Period"
-                  value={civitaiSearchPeriod}
-                  onChange={(e) => setCivitaiSearchPeriod(e.target.value)}
-                >
-                  {CIVITAI_SEARCH_PERIODS.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  style={{ width: "6.5rem" }}
-                  value={civitaiSearchBase}
-                  onChange={(e) => setCivitaiSearchBase(e.target.value)}
-                  placeholder="Base model"
-                  title="Base model filter"
-                  aria-label="Base model"
-                />
-                <button
-                  type="button"
-                  className="primary icon-btn icon-btn-primary"
-                  disabled={busy}
-                  title="Search"
-                  aria-label="Search"
-                  onClick={() => searchCivitai({ immediate: true })}
-                >
-                  <IconSearch />
-                </button>
-              </div>
+                  />
+                );
+              })()}
               <div className="row civitai-type-chips" role="group" aria-label="Model types">
                 {CIVITAI_SEARCH_TYPE_CHIPS.map((chip) => {
                   const on = civitaiSearchTypes.includes(chip.id);
@@ -9786,17 +10086,15 @@ export default function App() {
                 })}
               </div>
               {(() => {
-                const authorQ = searchAuthor.trim().toLowerCase();
-                let list = civitaiItems.filter(
-                  (item) => !authorQ || assetAuthor(item).toLowerCase().includes(authorQ),
-                );
-                if (searchSortLocal !== "api") {
-                  list = filterSortLibraryItems(list, {
-                    author: "",
-                    sort: searchSortLocal,
-                    mode: "search",
-                  });
-                }
+                const list = filterSortLibraryItems(civitaiItems, {
+                  query: searchQueryLocal,
+                  authors: searchAuthors,
+                  tags: searchTags,
+                  types: searchTypesFilter,
+                  models: searchModels,
+                  sort: searchSortLocal,
+                  mode: "search",
+                });
                 return renderGroupedLoraSections(list, searchGroupBy);
               })()}
               <div ref={civitaiSearchSentinelRef} className="agent-gallery-sentinel" />
@@ -9811,7 +10109,7 @@ export default function App() {
           )}
           {agentFocus === "favorites" && (
             <>
-              {favoriteTypeTabs.length === 0 ? (
+              {favoriteTypeTabs.length === 0 && imageFavorites.length === 0 ? (
                 <div className="gallery-empty">
                   <div className="gallery-empty-art">
                     <img
@@ -9824,111 +10122,47 @@ export default function App() {
                 </div>
               ) : (
                 <>
-                  <div className="row library-toolbar" style={{ marginBottom: "0.65rem" }}>
-                    <input
-                      style={{ flex: 1, minWidth: "10rem" }}
-                      type="search"
-                      value={favoritesQuery}
-                      onChange={(e) => setFavoritesQuery(e.target.value)}
-                      placeholder="Search favorites…"
-                      aria-label="Search favorites"
-                    />
-                    <input
-                      style={{ width: "8rem" }}
-                      value={favoritesAuthor}
-                      onChange={(e) => setFavoritesAuthor(e.target.value)}
-                      placeholder="Author"
-                      title="Filter by author"
-                      aria-label="Author filter"
-                    />
-                    <select
-                      aria-label="Favorite type filter"
-                      value={favoritesTypeFilter}
-                      onChange={(e) => {
-                        setFavoritesTypeFilter(e.target.value);
-                        if (e.target.value !== "all") setFavoriteType(e.target.value);
-                      }}
-                    >
-                      <option value="all">All types</option>
-                      {FAVORITE_TYPE_TABS.map((entry) => (
-                        <option key={entry.id} value={entry.id}>
-                          {entry.label}
-                        </option>
-                      ))}
-                    </select>
-                    <select
-                      aria-label="Favorite sort"
-                      value={favoritesSort}
-                      onChange={(e) => setFavoritesSort(e.target.value)}
-                    >
-                      <option value="recent">Recently added</option>
-                      <option value="name">Name A–Z</option>
-                      <option value="author">Author A–Z</option>
-                      <option value="downloads">Downloads</option>
-                    </select>
-                    <select
-                      aria-label="Group by"
-                      value={favoritesGroupBy}
-                      onChange={(e) => setFavoritesGroupBy(e.target.value)}
-                    >
-                      {LIBRARY_GROUP_OPTIONS.map((opt) => (
-                        <option key={opt.id} value={opt.id}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="row favorite-type-nav" role="tablist" aria-label="Favorite types">
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={favoritesTypeFilter === "all"}
-                      className={favoritesTypeFilter === "all" ? "primary" : "ghost"}
-                      onClick={() => setFavoritesTypeFilter("all")}
-                    >
-                      All
-                    </button>
-                    {favoriteTypeTabs.map((entry) => (
-                      <button
-                        key={entry.id}
-                        type="button"
-                        role="tab"
-                        aria-selected={favoritesTypeFilter === entry.id}
-                        className={favoritesTypeFilter === entry.id ? "primary" : "ghost"}
-                        onClick={() => {
-                          setFavoriteType(entry.id);
-                          setFavoritesTypeFilter(entry.id);
-                        }}
-                      >
-                        {entry.label}
-                      </button>
-                    ))}
-                  </div>
-                  {favoritesTypeFilter === "Images" && communityErr ? (
-                    <p className="err">{communityErr}</p>
-                  ) : null}
-                  {favoritesTypeFilter === "Images" && communityNote ? (
-                    <p className="hint">{communityNote}</p>
-                  ) : null}
                   {(() => {
-                    const typeForList = favoritesTypeFilter;
-                    const showImages = typeForList === "Images";
-                    const source = showImages
-                      ? imageFavorites
-                      : typeForList === "all"
-                        ? [
-                            ...favorites.filter((item) => item?.kind !== "community-image"),
-                            ...imageFavorites,
-                          ]
-                        : favorites.filter(
-                            (item) =>
-                              item?.kind !== "community-image" &&
-                              favoriteTypeId(item) === typeForList,
-                          );
+                    const source = [
+                      ...favorites.filter((item) => item?.kind !== "community-image"),
+                      ...imageFavorites,
+                    ];
+                    const opts = libraryOptionLists(source, favoritesQuery);
+                    return (
+                      <LibraryFilterBar
+                        query={favoritesQuery}
+                        onQueryChange={setFavoritesQuery}
+                        queryPlaceholder="Search favorites…"
+                        authors={opts.authors}
+                        tags={opts.tags}
+                        types={opts.types}
+                        models={opts.models}
+                        selectedAuthors={favoritesAuthors}
+                        selectedTags={favoritesTags}
+                        selectedTypes={favoritesTypesFilter}
+                        selectedModels={favoritesModels}
+                        onAuthorsChange={setFavoritesAuthors}
+                        onTagsChange={setFavoritesTags}
+                        onTypesChange={setFavoritesTypesFilter}
+                        onModelsChange={setFavoritesModels}
+                        sort={favoritesSort}
+                        onSortChange={setFavoritesSort}
+                        groupBy={favoritesGroupBy}
+                        onGroupByChange={setFavoritesGroupBy}
+                      />
+                    );
+                  })()}
+                  {(() => {
+                    const source = [
+                      ...favorites.filter((item) => item?.kind !== "community-image"),
+                      ...imageFavorites,
+                    ];
                     const filtered = filterSortLibraryItems(source, {
                       query: favoritesQuery,
-                      type: "all",
-                      author: favoritesAuthor,
+                      authors: favoritesAuthors,
+                      tags: favoritesTags,
+                      types: favoritesTypesFilter,
+                      models: favoritesModels,
                       sort: favoritesSort,
                       mode: "favorites",
                     });
@@ -9944,13 +10178,6 @@ export default function App() {
                             />
                           </div>
                         </div>
-                      );
-                    }
-                    if (showImages) {
-                      return (
-                        <ul className="agent-gallery-list">
-                          {filtered.map((item) => renderCommunityTile(item))}
-                        </ul>
                       );
                     }
                     const images = filtered.filter((item) => item?.kind === "community-image");
@@ -10082,57 +10309,6 @@ export default function App() {
                 </div>
               ) : (
                 <>
-                  <div className="row library-toolbar" style={{ marginBottom: "0.65rem" }}>
-                    <input
-                      style={{ flex: 1, minWidth: "10rem" }}
-                      type="search"
-                      value={installedQuery}
-                      onChange={(e) => setInstalledQuery(e.target.value)}
-                      placeholder="Search installed…"
-                      aria-label="Search installed"
-                    />
-                    <input
-                      style={{ width: "8rem" }}
-                      value={installedAuthor}
-                      onChange={(e) => setInstalledAuthor(e.target.value)}
-                      placeholder="Author"
-                      title="Filter by author"
-                      aria-label="Author filter"
-                    />
-                    <select
-                      aria-label="Installed kind filter"
-                      value={installedTypeFilter}
-                      onChange={(e) => setInstalledTypeFilter(e.target.value)}
-                    >
-                      <option value="all">All kinds</option>
-                      {INSTALLED_SECTION_ORDER.map((sec) => (
-                        <option key={sec.id} value={sec.id}>
-                          {sec.title}
-                        </option>
-                      ))}
-                    </select>
-                    <select
-                      aria-label="Installed sort"
-                      value={installedSort}
-                      onChange={(e) => setInstalledSort(e.target.value)}
-                    >
-                      <option value="recent">Recently installed</option>
-                      <option value="name">Name A–Z</option>
-                      <option value="author">Author A–Z</option>
-                      <option value="downloads">Downloads</option>
-                    </select>
-                    <select
-                      aria-label="Group by"
-                      value={installedGroupBy}
-                      onChange={(e) => setInstalledGroupBy(e.target.value)}
-                    >
-                      {LIBRARY_GROUP_OPTIONS.map((opt) => (
-                        <option key={opt.id} value={opt.id}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
                   {(() => {
                     const enriched = installedAssets.map((asset) => {
                       const fav = favorites.find((f) => favoriteAssetsMatch(f, asset));
@@ -10140,6 +10316,14 @@ export default function App() {
                       return {
                         ...asset,
                         creator: asset.creator || fav?.creator || "",
+                        nsfw: asset.nsfw ?? fav?.nsfw,
+                        nsfwLevel: asset.nsfwLevel ?? fav?.nsfwLevel,
+                        civitaiUrl: asset.civitaiUrl || fav?.civitaiUrl || null,
+                        tags: asset.tags?.length ? asset.tags : fav?.tags || assetTags(fav || {}),
+                        trainedWords:
+                          asset.trainedWords?.length
+                            ? asset.trainedWords
+                            : fav?.trainedWords || undefined,
                         stats:
                           downloads != null
                             ? { ...(asset.stats || {}), downloadCount: downloads }
@@ -10155,42 +10339,68 @@ export default function App() {
                         ),
                       };
                     });
+                    const opts = libraryOptionLists(enriched, installedQuery);
                     const filtered = filterSortLibraryItems(enriched, {
                       query: installedQuery,
-                      type: installedTypeFilter,
-                      author: installedAuthor,
+                      authors: installedAuthors,
+                      tags: installedTags,
+                      types: installedTypesFilter,
+                      models: installedModels,
                       sort: installedSort,
                       mode: "installed",
                     });
-                    // Default "type" grouping keeps prior section labels when possible.
-                    if (installedGroupBy === "type") {
-                      return (
-                        <div className="installed-sections">
-                          {groupInstalledAssets(filtered).map((section) => (
-                            <section
-                              key={section.id}
-                              className="installed-section"
-                              aria-label={section.title}
-                            >
-                              <h3 className="installed-section-title">
-                                {section.title}
-                                <span className="hint"> ({section.items.length})</span>
-                              </h3>
-                              <div className="lora-row agent-gallery-list">
-                                {section.items.map((card) =>
-                                  renderLoraCard(card, {
-                                    onAfterPin: isPinnableAsset(card)
-                                      ? () => setTab("gallery")
-                                      : undefined,
-                                  }),
-                                )}
-                              </div>
-                            </section>
-                          ))}
-                        </div>
-                      );
-                    }
-                    return renderGroupedLoraSections(filtered, installedGroupBy);
+                    return (
+                      <>
+                        <LibraryFilterBar
+                          query={installedQuery}
+                          onQueryChange={setInstalledQuery}
+                          queryPlaceholder="Search installed…"
+                          authors={opts.authors}
+                          tags={opts.tags}
+                          types={opts.types}
+                          models={opts.models}
+                          selectedAuthors={installedAuthors}
+                          selectedTags={installedTags}
+                          selectedTypes={installedTypesFilter}
+                          selectedModels={installedModels}
+                          onAuthorsChange={setInstalledAuthors}
+                          onTagsChange={setInstalledTags}
+                          onTypesChange={setInstalledTypesFilter}
+                          onModelsChange={setInstalledModels}
+                          sort={installedSort}
+                          onSortChange={setInstalledSort}
+                          groupBy={installedGroupBy}
+                          onGroupByChange={setInstalledGroupBy}
+                        />
+                        {installedGroupBy === "type" ? (
+                          <div className="installed-sections">
+                            {groupInstalledAssets(filtered).map((section) => (
+                              <section
+                                key={section.id}
+                                className="installed-section"
+                                aria-label={section.title}
+                              >
+                                <h3 className="installed-section-title">
+                                  {section.title}
+                                  <span className="hint"> ({section.items.length})</span>
+                                </h3>
+                                <div className="lora-row agent-gallery-list">
+                                  {section.items.map((card) =>
+                                    renderLoraCard(card, {
+                                      onAfterPin: isPinnableAsset(card)
+                                        ? () => setTab("gallery")
+                                        : undefined,
+                                    }),
+                                  )}
+                                </div>
+                              </section>
+                            ))}
+                          </div>
+                        ) : (
+                          renderGroupedLoraSections(filtered, installedGroupBy)
+                        )}
+                      </>
+                    );
                   })()}
                 </>
               )}
@@ -10228,50 +10438,17 @@ export default function App() {
                     aria-pressed={selected}
                     title="Select for preview"
                     onClick={() => selectGalleryPreview(g)}
-                    onDoubleClick={() => {
-                      selectGalleryPreview(g);
-                      setGalleryDetail(asResult);
-                    }}
                   >
                     <MediaFigure item={g} src={gallerySrc(g)} alt="" />
                   </button>
                   <div className="agent-gallery-tile-actions">
-                    {renderFreyaGalleryActions(asResult, { showOpen: true })}
+                    {renderFreyaGalleryActions(asResult)}
                   </div>
                 </li>
               );
             })}
           </ul>
         </section>
-      )}
-
-      {tab === "gallery" && galleryDetail && (
-        <div
-          className="civitai-modal-backdrop"
-          role="presentation"
-          onClick={() => setGalleryDetail(null)}
-        >
-          <div
-            className="civitai-modal community-image-modal freya-gallery-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-label="Gallery image"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="civitai-modal-head">
-              <h3>Your generation</h3>
-              <div className="row lora-card-actions agent-gallery-actions">
-                {renderFreyaGalleryActions(galleryDetail)}
-                <button type="button" className="ghost" onClick={() => setGalleryDetail(null)}>
-                  Close
-                </button>
-              </div>
-            </div>
-            <div className="civitai-modal-gallery">
-              <MediaFigure item={galleryDetail} src={galleryDetail.url} alt="" />
-            </div>
-          </div>
-        </div>
       )}
 
       {tab === "worker" && isAdmin && (
@@ -11707,168 +11884,170 @@ export default function App() {
                 </button>
               </div>
             </div>
-            <div className="civitai-modal-gallery">
-              {detailImageItems.length > 0 ? (
-                <>
-                  <CommunityMedia
-                    item={
-                      detailImageItems[Math.min(detailImageIdx, detailImageItems.length - 1)]
-                    }
-                    variant="modal"
-                    alt=""
-                  />
-                  {detailImageItems.length > 1 && (
-                    <div className="row civitai-modal-thumbs">
-                      {detailImageItems.map((media, i) => (
-                        <button
-                          key={media.url}
-                          type="button"
-                          className={i === detailImageIdx ? "primary" : "ghost"}
-                          onClick={() => setDetailImageIdx(i)}
-                        >
-                          <CommunityMedia item={media} variant="tile" alt="" />
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </>
-              ) : (
-                <div className="lora-card-thumb-fallback">No preview</div>
-              )}
-            </div>
-            <div className="civitai-modal-body">
-              {(civitaiDetailBusy || civitaiDetail.loading) && (
-                <p className="hint">Loading details…</p>
-              )}
-              {civitaiDetail.error && <p className="hint">{civitaiDetail.error}</p>}
-              {detailModel.needsBase && (
-                <p className="civitai-needs-base">{detailModel.needsBase}</p>
-              )}
-              {detailModel.description && <p>{detailModel.description}</p>}
-              {(detailModel.trainedWords?.length || detailModel.triggerWord) && (
-                <p className="hint">
-                  Triggers:{" "}
-                  {(detailModel.trainedWords?.length
-                    ? detailModel.trainedWords
-                    : [detailModel.triggerWord]
-                  ).filter(Boolean).join(" · ")}
-                </p>
-              )}
-              {(detailModel.stats || detailModel.downloadCount != null) && (
-                <p className="hint">
-                  {[
-                    formatStat(detailModel.stats?.downloadCount ?? detailModel.downloadCount) &&
-                      `${formatStat(detailModel.stats?.downloadCount ?? detailModel.downloadCount)} downloads`,
-                    formatStat(detailModel.stats?.thumbsUpCount ?? detailModel.thumbsUp) &&
-                      `${formatStat(detailModel.stats?.thumbsUpCount ?? detailModel.thumbsUp)} likes`,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </p>
-              )}
-              {detailVersions.length > 0 && (
-                <div className="civitai-variant-picks" aria-label="Version and file">
-                  <label>
-                    Version
-                    <select
-                      value={detailSelectedVersion?.id ?? detailModel.versionId ?? ""}
-                      onChange={(e) => {
-                        const vid = Number(e.target.value);
-                        const ver =
-                          detailVersions.find((v) => String(v.id) === String(vid)) ||
-                          detailVersions[0];
-                        const primary = pickPrimaryCivitaiFile(ver?.files || []);
-                        selectCivitaiVariant(vid, primary?.id);
-                      }}
-                    >
-                      {detailVersions.map((v) => (
-                        <option key={v.id} value={v.id}>
-                          {v.name}
-                          {v.baseModel ? ` · ${v.baseModel}` : ""}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  {detailFiles.length > 0 && (
+            <div className="civitai-asset-modal-main">
+              <div className="civitai-modal-gallery">
+                {detailImageItems.length > 0 ? (
+                  <>
+                    <CommunityMedia
+                      item={
+                        detailImageItems[Math.min(detailImageIdx, detailImageItems.length - 1)]
+                      }
+                      variant="modal"
+                      alt=""
+                    />
+                    {detailImageItems.length > 1 && (
+                      <div className="row civitai-modal-thumbs">
+                        {detailImageItems.map((media, i) => (
+                          <button
+                            key={media.url}
+                            type="button"
+                            className={i === detailImageIdx ? "primary" : "ghost"}
+                            onClick={() => setDetailImageIdx(i)}
+                          >
+                            <CommunityMedia item={media} variant="tile" alt="" />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="lora-card-thumb-fallback">No preview</div>
+                )}
+              </div>
+              <div className="civitai-modal-body">
+                {(civitaiDetailBusy || civitaiDetail.loading) && (
+                  <p className="hint">Loading details…</p>
+                )}
+                {civitaiDetail.error && <p className="hint">{civitaiDetail.error}</p>}
+                {detailModel.needsBase && (
+                  <p className="civitai-needs-base">{detailModel.needsBase}</p>
+                )}
+                {detailModel.description && <p>{detailModel.description}</p>}
+                {(detailModel.trainedWords?.length || detailModel.triggerWord) && (
+                  <p className="hint">
+                    Triggers:{" "}
+                    {(detailModel.trainedWords?.length
+                      ? detailModel.trainedWords
+                      : [detailModel.triggerWord]
+                    ).filter(Boolean).join(" · ")}
+                  </p>
+                )}
+                {(detailModel.stats || detailModel.downloadCount != null) && (
+                  <p className="hint">
+                    {[
+                      formatStat(detailModel.stats?.downloadCount ?? detailModel.downloadCount) &&
+                        `${formatStat(detailModel.stats?.downloadCount ?? detailModel.downloadCount)} downloads`,
+                      formatStat(detailModel.stats?.thumbsUpCount ?? detailModel.thumbsUp) &&
+                        `${formatStat(detailModel.stats?.thumbsUpCount ?? detailModel.thumbsUp)} likes`,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </p>
+                )}
+                {detailVersions.length > 0 && (
+                  <div className="civitai-variant-picks" aria-label="Version and file">
                     <label>
-                      File
+                      Version
                       <select
-                        value={detailModel.fileId ?? pickPrimaryCivitaiFile(detailFiles)?.id ?? ""}
+                        value={detailSelectedVersion?.id ?? detailModel.versionId ?? ""}
                         onChange={(e) => {
-                          const fid = Number(e.target.value);
-                          selectCivitaiVariant(
-                            detailSelectedVersion?.id ?? detailModel.versionId,
-                            fid,
-                          );
+                          const vid = Number(e.target.value);
+                          const ver =
+                            detailVersions.find((v) => String(v.id) === String(vid)) ||
+                            detailVersions[0];
+                          const primary = pickPrimaryCivitaiFile(ver?.files || []);
+                          selectCivitaiVariant(vid, primary?.id);
                         }}
                       >
-                        {detailFiles.map((f) => {
-                          const size = formatCivitaiFileSize(f);
-                          const fmt = f.format || f.type || "";
-                          return (
-                            <option key={f.id ?? f.name} value={f.id}>
-                              {[f.name || "file", fmt, f.primary ? "primary" : "", size]
-                                .filter(Boolean)
-                                .join(" · ")}
-                            </option>
-                          );
-                        })}
+                        {detailVersions.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.name}
+                            {v.baseModel ? ` · ${v.baseModel}` : ""}
+                          </option>
+                        ))}
                       </select>
                     </label>
-                  )}
-                  {(detailModel.fileName || detailModel.fileFormat) && (
-                    <p className="hint">
-                      Installs as{" "}
-                      <code>{destPathForAsset(detailModel)}</code>
-                    </p>
-                  )}
-                </div>
-              )}
-              {(civitaiDetail.localOnly || detailModel.localAsset || detailModel.path) && (
-                <p className="hint">
-                  {[
-                    detailModel.path && `Path: ${detailModel.path}`,
-                    detailModel.baseModel && `Base: ${detailModel.baseModel}`,
-                    detailModel.sizeBytes != null && `Size: ${formatBytes(detailModel.sizeBytes)}`,
-                    detailModel.kind && `Kind: ${detailModel.kind}`,
-                    detailModel.modelId != null && `Civitai model: ${detailModel.modelId}`,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </p>
-              )}
-              {(detailModel.needsBase || detailModel.baseModel) && (
-                <p className="hint">
-                  {detailModel.needsBase ||
-                    `LoRA base family: ${detailModel.baseModel}. Install a matching checkpoint to checkpoints/ on the local worker, then set it as active base on the Worker tab.`}
-                </p>
-              )}
-              {detailSuggestions.length > 0 && (
-                <div className="civitai-related">
-                  <h4>
-                    {detailSuggestionsAreRecommended
-                      ? "Recommended base checkpoint"
-                      : "Needs checkpoint / related"}
-                  </h4>
-                  <p className="hint">
-                    {detailSuggestionsAreRecommended
-                      ? "Civitai lists these checkpoints for this version. Install one, then set it as the active base."
-                      : "Civitai does not expose a hard dependency graph — Freya suggests popular checkpoints for this base family so you can install and set one as active base. Install puts weights under FREYA_MODELS_DIR (game drive / PVC); set active base after."}
-                  </p>
-                  <div className="lora-row">
-                    {detailSuggestions.map((rel) => {
-                      const card = rel?.model || rel;
-                      return renderLoraCard(
-                        {
-                          ...card,
-                          _relationNote: rel?.note || rel?.relation,
-                        },
-                        { compact: true },
-                      );
-                    })}
+                    {detailFiles.length > 0 && (
+                      <label>
+                        File
+                        <select
+                          value={detailModel.fileId ?? pickPrimaryCivitaiFile(detailFiles)?.id ?? ""}
+                          onChange={(e) => {
+                            const fid = Number(e.target.value);
+                            selectCivitaiVariant(
+                              detailSelectedVersion?.id ?? detailModel.versionId,
+                              fid,
+                            );
+                          }}
+                        >
+                          {detailFiles.map((f) => {
+                            const size = formatCivitaiFileSize(f);
+                            const fmt = f.format || f.type || "";
+                            return (
+                              <option key={f.id ?? f.name} value={f.id}>
+                                {[f.name || "file", fmt, f.primary ? "primary" : "", size]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </label>
+                    )}
+                    {(detailModel.fileName || detailModel.fileFormat) && (
+                      <p className="hint">
+                        Installs as{" "}
+                        <code>{destPathForAsset(detailModel)}</code>
+                      </p>
+                    )}
                   </div>
-                </div>
-              )}
+                )}
+                {(civitaiDetail.localOnly || detailModel.localAsset || detailModel.path) && (
+                  <p className="hint">
+                    {[
+                      detailModel.path && `Path: ${detailModel.path}`,
+                      detailModel.baseModel && `Base: ${detailModel.baseModel}`,
+                      detailModel.sizeBytes != null && `Size: ${formatBytes(detailModel.sizeBytes)}`,
+                      detailModel.kind && `Kind: ${detailModel.kind}`,
+                      detailModel.modelId != null && `Civitai model: ${detailModel.modelId}`,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </p>
+                )}
+                {(detailModel.needsBase || detailModel.baseModel) && (
+                  <p className="hint">
+                    {detailModel.needsBase ||
+                      `LoRA base family: ${detailModel.baseModel}. Install a matching checkpoint to checkpoints/ on the local worker, then set it as active base on the Worker tab.`}
+                  </p>
+                )}
+                {detailSuggestions.length > 0 && (
+                  <div className="civitai-related">
+                    <h4>
+                      {detailSuggestionsAreRecommended
+                        ? "Recommended base checkpoint"
+                        : "Needs checkpoint / related"}
+                    </h4>
+                    <p className="hint">
+                      {detailSuggestionsAreRecommended
+                        ? "Civitai lists these checkpoints for this version. Install one, then set it as the active base."
+                        : "Civitai does not expose a hard dependency graph — Freya suggests popular checkpoints for this base family so you can install and set one as active base. Install puts weights under FREYA_MODELS_DIR (game drive / PVC); set active base after."}
+                    </p>
+                    <div className="lora-row">
+                      {detailSuggestions.map((rel) => {
+                        const card = rel?.model || rel;
+                        return renderLoraCard(
+                          {
+                            ...card,
+                            _relationNote: rel?.note || rel?.relation,
+                          },
+                          { compact: true },
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         </div>
