@@ -257,12 +257,9 @@ release:
 
 deploy:
   stage: deploy
-  image: bitnami/kubectl:latest
-  tags:
-    - kubernetes
-deploy:
-  stage: deploy
-  image: bitnami/kubectl:latest
+  # alpine/k8s: shell + kubectl (registry.k8s.io/kubectl is distroless / no shell for CI scripts).
+  # Pin minor; bump deliberately — not :latest.
+  image: alpine/k8s:1.31.5
   tags:
     - kubernetes
   # Wait for every Harbor retag so CR patches never point at a missing tag.
