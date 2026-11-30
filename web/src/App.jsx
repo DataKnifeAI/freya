@@ -2354,7 +2354,13 @@ function assetBaseModelLabel(item) {
 }
 
 function assetTypeLabel(item) {
-  if (item?.kind === "community-image") return "Images";
+  if (item?.kind === "community-image") {
+    if (item.modelType) return item.modelType;
+    const media = String(item.mediaType || item.type || "image")
+      .trim()
+      .toLowerCase();
+    return media === "video" ? "Video" : "Image";
+  }
   return favoriteTypeId(item) || item?.modelType || item?.kind || "Other";
 }
 
@@ -2606,6 +2612,43 @@ function libraryOptionLists(items, query = "") {
     tags: uniqueSortedLabels(tags),
     types: uniqueSortedLabels(types),
     models: uniqueSortedLabels(models),
+  };
+}
+
+/** True when Favorites/Installed need a Civitai hydrate for filter/sort/group fields. */
+function libraryMetaIncomplete(item) {
+  if (!item || item.kind === "community-image") return false;
+  const hasAuthor = Boolean(assetAuthor(item));
+  const hasBase = Boolean(String(item.baseModel || "").trim());
+  const hasType = Boolean(String(item.modelType || item.kind || "").trim());
+  const hasStats = Boolean(assetStatsBlob(item));
+  // Tags are nice-to-have (some Civitai assets have none); still fill when present.
+  return !hasAuthor || !hasBase || !hasType || !hasStats;
+}
+
+/** Normalize community gallery rows so LibraryFilterBar can filter/sort/group them. */
+function communityLibraryItem(item) {
+  if (!item) return item;
+  const resources = Array.isArray(item.resources) ? item.resources : [];
+  const tagBits = [];
+  for (const r of resources) {
+    if (r?.name) tagBits.push(String(r.name));
+    if (r?.type) tagBits.push(String(r.type));
+  }
+  const media = String(item.mediaType || item.type || "image")
+    .trim()
+    .toLowerCase();
+  const modelType = media === "video" ? "Video" : "Image";
+  return {
+    ...item,
+    kind: "community-image",
+    name: item.prompt || item.name || `Image ${item.id}`,
+    creator: item.username || item.creator || assetAuthor(item) || "",
+    username: item.username || item.creator || "",
+    baseModel: item.checkpoint || item.baseModel || "",
+    modelType,
+    tags: item.tags?.length ? item.tags : tagBits,
+    publishedAt: item.publishedAt || item.createdAt || null,
   };
 }
 
@@ -3437,7 +3480,11 @@ function installedGalleryContextLora(ctx, installed) {
 
 function communityCheckpointLine(item) {
   if (!item?.checkpoint) return "";
-  if (item.kind === "community-image") return String(item.checkpoint);
+  // Image favorites omit install flags; live gallery rows keep installed/different.
+  const hasInstallStatus =
+    typeof item.checkpointInstalled === "boolean" ||
+    typeof item.checkpointDifferent === "boolean";
+  if (!hasInstallStatus) return String(item.checkpoint);
   return [
     item.checkpoint,
     item.checkpointDifferent ? "different" : "",
@@ -3999,6 +4046,13 @@ export default function App() {
   const [installedModels, setInstalledModels] = useState([]);
   const [installedSort, setInstalledSort] = useState("date");
   const [installedGroupBy, setInstalledGroupBy] = useState("type");
+  const [galleryQuery, setGalleryQuery] = useState("");
+  const [galleryAuthors, setGalleryAuthors] = useState([]);
+  const [galleryTags, setGalleryTags] = useState([]);
+  const [galleryTypesFilter, setGalleryTypesFilter] = useState([]);
+  const [galleryModels, setGalleryModels] = useState([]);
+  const [gallerySort, setGallerySort] = useState("date");
+  const [galleryGroupBy, setGalleryGroupBy] = useState("none");
   const [civitaiSubview, setCivitaiSubviewState] = useState(readStoredCivitaiSubview);
   /** Agent tab: suggestions table, Meta, or a Civitai library subview (search stays typed). */
   const [agentFocus, setAgentFocus] = useState("suggestions");
@@ -6327,12 +6381,14 @@ export default function App() {
     }, 400);
   };
 
-  /** Fill missing Installed card thumbs from Civitai model / model-versions. */
+  /** Fill missing Installed thumbs + filter metadata from Civitai model / model-versions. */
   const enrichInstalledThumbs = async (list) => {
     const need = (list || []).filter((a) => {
-      if (!a?.path || a.thumbnailUrl) return false;
+      if (!a?.path) return false;
       if (enrichAttemptedRef.current.has(a.path)) return false;
-      return a.versionId != null || (a.modelId != null && a.modelId !== "");
+      if (!(a.versionId != null || (a.modelId != null && a.modelId !== ""))) return false;
+      // Also hydrate when a thumb exists but author/tags/type/base/stats are missing.
+      return !a.thumbnailUrl || libraryMetaIncomplete(a);
     });
     if (!need.length) return;
     for (const a of need) enrichAttemptedRef.current.add(a.path);
@@ -6349,21 +6405,23 @@ export default function App() {
             data = await api(`/v1/civitai/model-versions/${asset.versionId}`);
           }
           const model = data?.model || data;
+          if (!model) continue;
           const thumb = model?.thumbnailUrl || model?.imageUrls?.[0] || null;
-          if (!thumb) continue;
           const resolvedModelId = model?.id ?? model?.modelId ?? asset.modelId ?? null;
-          rememberCivitaiThumb(
-            {
-              modelId: resolvedModelId,
-              versionId: asset.versionId ?? model?.versionId,
-            },
-            thumb,
-          );
+          if (thumb) {
+            rememberCivitaiThumb(
+              {
+                modelId: resolvedModelId,
+                versionId: asset.versionId ?? model?.versionId,
+              },
+              thumb,
+            );
+          }
           const applyThumb = (a) =>
             a?.path === asset.path
               ? {
                   ...a,
-                  thumbnailUrl: a.thumbnailUrl || thumb,
+                  thumbnailUrl: a.thumbnailUrl || thumb || a.thumbnailUrl,
                   modelId: a.modelId ?? resolvedModelId,
                   imageUrls: a.imageUrls?.length ? a.imageUrls : model?.imageUrls,
                   creator: a.creator || assetAuthor(model) || "",
@@ -6397,6 +6455,78 @@ export default function App() {
       }
     };
     await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  };
+
+  /** Preload Favorites author/tags/type/base/stats so filters work without opening detail. */
+  const enrichFavoritesMeta = async (list) => {
+    const need = (list || []).filter((f) => {
+      if (!f || f.kind === "community-image") return false;
+      const modelId = resolveCivitaiModelId(f);
+      const versionId = f.versionId ?? f.modelVersionId;
+      if (modelId == null && !(versionId != null && Number(versionId) > 0)) return false;
+      const key = `fav:${modelId ?? "v"}:${versionId ?? ""}`;
+      if (enrichAttemptedRef.current.has(key)) return false;
+      return libraryMetaIncomplete(f);
+    });
+    if (!need.length) return;
+    for (const f of need) {
+      const modelId = resolveCivitaiModelId(f);
+      const versionId = f.versionId ?? f.modelVersionId;
+      enrichAttemptedRef.current.add(`fav:${modelId ?? "v"}:${versionId ?? ""}`);
+    }
+    const concurrency = Math.min(3, need.length);
+    let cursor = 0;
+    /** @type {{ fav: object, live: object }[]} */
+    const merges = [];
+    const worker = async () => {
+      while (cursor < need.length) {
+        const fav = need[cursor++];
+        try {
+          let data;
+          const modelId = resolveCivitaiModelId(fav);
+          const versionId = fav.versionId ?? fav.modelVersionId;
+          if (modelId != null) {
+            data = await api(`/v1/civitai/models/${modelId}`);
+          } else {
+            data = await api(`/v1/civitai/model-versions/${versionId}`);
+          }
+          const model = data?.model || data;
+          if (!model) continue;
+          const live = applyCivitaiVariant(
+            {
+              ...fav,
+              ...model,
+              modelId: resolveCivitaiModelId(model) ?? modelId ?? fav.modelId,
+              id: resolveCivitaiModelId(model) ?? model.id ?? fav.id,
+            },
+            fav.versionId ?? model.versionId,
+            fav.fileId ?? model.fileId,
+          );
+          merges.push({ fav, live });
+        } catch {
+          /* ignore per-favorite resolve failures */
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    if (!merges.length) return;
+    // One state write + one studio persist so concurrent hydrates cannot clobber.
+    setFavorites((prev) => {
+      let changed = false;
+      let next = prev;
+      for (const { fav, live } of merges) {
+        next = next.map((f) => {
+          if (!favoriteAssetsMatch(f, live) && !favoriteAssetsMatch(f, fav)) return f;
+          const merged = mergeFavoriteFromLive(f, live);
+          if (merged !== f) changed = true;
+          return merged;
+        });
+      }
+      if (!changed) return prev;
+      writeFavorites(next);
+      void persistStudio({ favorites: next });
+      return next;
+    });
   };
 
   const cancelDownloadJob = async (id) => {
@@ -7981,13 +8111,10 @@ export default function App() {
         : detailModel?.thumbnailUrl
           ? [detailModel.thumbnailUrl]
           : []) || [];
+  // Each selector thumb must use its own URL — a shared thumbnailUrl made every
+  // CommunityMedia tile prefer the same still via communityPreviewSrc.
   const detailImageItems = detailImages
-    .map((url) =>
-      civitaiMediaFromUrl(url, {
-        imageUrls: detailImages,
-        thumbnailUrl: pickCivitaiStill(detailImages),
-      }),
-    )
+    .map((url) => civitaiMediaFromUrl(url, { imageUrls: detailImages }))
     .filter(Boolean);
   const detailRelated = civitaiDetail?.related || [];
   const detailRecommendedRaw =
@@ -8676,6 +8803,18 @@ export default function App() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [communityDetail]);
+
+  // Favorites list load: hydrate author/tags/type/base/stats without opening detail.
+  useEffect(() => {
+    if (!settings?.civitaiConfigured) return undefined;
+    if (tab !== "agent" || agentFocus !== "favorites") return undefined;
+    const incomplete = favorites.some(libraryMetaIncomplete);
+    if (!incomplete) return undefined;
+    const t = setTimeout(() => {
+      void enrichFavoritesMeta(favorites);
+    }, 350);
+    return () => clearTimeout(t);
+  }, [tab, agentFocus, favorites, settings?.civitaiConfigured]);
 
   const openAgentLibrary = (id) => {
     setAgentFocus(id);
@@ -9882,15 +10021,67 @@ export default function App() {
                 }. Click an image for details. Install missing deps when shown; after install the same slot becomes Copy (clears composer, then fills prompt and meta).`
               : "Open a model, or use a suggested or installed row, to list community images for that version."}
           </p>
+          {(() => {
+            const source = communityImages.map(communityLibraryItem);
+            const opts = libraryOptionLists(source, galleryQuery);
+            return (
+              <LibraryFilterBar
+                query={galleryQuery}
+                onQueryChange={setGalleryQuery}
+                queryPlaceholder="Search community images…"
+                authors={opts.authors}
+                tags={opts.tags}
+                types={opts.types}
+                models={opts.models}
+                selectedAuthors={galleryAuthors}
+                selectedTags={galleryTags}
+                selectedTypes={galleryTypesFilter}
+                selectedModels={galleryModels}
+                onAuthorsChange={setGalleryAuthors}
+                onTagsChange={setGalleryTags}
+                onTypesChange={setGalleryTypesFilter}
+                onModelsChange={setGalleryModels}
+                sort={gallerySort}
+                onSortChange={setGallerySort}
+                groupBy={galleryGroupBy}
+                onGroupByChange={setGalleryGroupBy}
+              />
+            );
+          })()}
           {communityBusy && <p className="hint">Loading community images…</p>}
           {communityErr && <p className="err">{communityErr}</p>}
           {communityNote && <p className="hint">{communityNote}</p>}
           {!communityBusy && galleryContext && communityImages.length === 0 && !communityErr && (
             <p className="hint">No community images for this version.</p>
           )}
-          <ul className="agent-gallery-list">
-            {communityImages.map((item) => renderCommunityTile(item))}
-          </ul>
+          {(() => {
+            const source = communityImages.map(communityLibraryItem);
+            const filtered = filterSortLibraryItems(source, {
+              query: galleryQuery,
+              authors: galleryAuthors,
+              tags: galleryTags,
+              types: galleryTypesFilter,
+              models: galleryModels,
+              sort: gallerySort,
+              mode: "favorites",
+            });
+            if (!communityBusy && galleryContext && communityImages.length > 0 && filtered.length === 0) {
+              return <p className="hint">No community images match these filters.</p>;
+            }
+            const sections = groupLibraryItems(filtered, galleryGroupBy);
+            return (
+              <>
+                {sections.map((sec) => (
+                  <div key={sec.id}>
+                    {sec.title ? <h4 className="installed-section-title">{sec.title}</h4> : null}
+                    <ul className="agent-gallery-list">
+                      {sec.items.map((item) => renderCommunityTile(item))}
+                    </ul>
+                  </div>
+                ))}
+              </>
+            );
+          })()}
           <div ref={communitySentinelRef} className="agent-gallery-sentinel" />
           {communityMore && <p className="hint">Loading more images…</p>}
         </section>
@@ -12082,7 +12273,7 @@ export default function App() {
                       <div className="row civitai-modal-thumbs">
                         {detailImageItems.map((media, i) => (
                           <button
-                            key={media.url}
+                            key={`${i}-${media.url}`}
                             type="button"
                             className={i === detailImageIdx ? "primary" : "ghost"}
                             onClick={() => setDetailImageIdx(i)}

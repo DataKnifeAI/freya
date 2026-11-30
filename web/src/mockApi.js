@@ -2401,6 +2401,8 @@ export async function mockApi(path, opts = {}) {
         clipSkip: 2,
         size: "832x1216",
         url: "",
+        mediaType: "image",
+        username: "harbor-artist",
         nsfw: false,
         nsfwLevel: "None",
         civitaiUrl: `https://civitai.com/images/11${versionQuery}`,
@@ -2446,6 +2448,8 @@ export async function mockApi(path, opts = {}) {
         clipSkip: 2,
         size: "832x1216",
         url: "",
+        mediaType: "image",
+        username: "night-studio",
         nsfw: true,
         nsfwLevel: "X",
         civitaiUrl: `https://civitai.red/images/12${versionQuery}`,
@@ -2469,15 +2473,20 @@ export async function mockApi(path, opts = {}) {
     if (pageIndex === 1) {
       while (pageItems.length < limit) {
         const n = 100 + pageItems.length + 1;
+        const authors = ["harbor-artist", "moon-ink", "atelier-kai", "pixel-dock"];
+        const checkpoints = ["waiNSFWIllustrious_v100", "Anime Illustrator", "SDXL Base"];
         pageItems.push({
           id: n,
           prompt: `community example ${n}`,
           negativePrompt: "lowres",
           url: "/empty-gallery.png",
+          mediaType: n % 7 === 0 ? "video" : "image",
+          username: authors[n % authors.length],
           nsfw: false,
           civitaiUrl: `https://civitai.com/images/${n}${versionQuery}`,
-          resources: [],
+          resources: [{ name: checkpoints[n % checkpoints.length], type: "Checkpoint" }],
           modelVersionIds: modelVersionId ? [modelVersionId] : [],
+          checkpoint: checkpoints[n % checkpoints.length],
           checkpointDifferent: false,
           missingResources: [],
         });
@@ -2485,15 +2494,19 @@ export async function mockApi(path, opts = {}) {
     } else if (pageIndex <= 3) {
       pageItems = Array.from({ length: limit }, (_, i) => {
         const id = pageIndex * 1000 + i + 1;
+        const authors = ["harbor-artist", "moon-ink", "atelier-kai"];
         return {
           id,
           prompt: `page ${pageIndex} image ${i + 1}`,
           negativePrompt: "",
           url: "/empty-gallery.png",
+          mediaType: "image",
+          username: authors[i % authors.length],
           nsfw: false,
           civitaiUrl: `https://civitai.com/images/${id}${versionQuery}`,
-          resources: [],
+          resources: [{ name: "Anime Illustrator", type: "Checkpoint" }],
           modelVersionIds: modelVersionId ? [modelVersionId] : [],
+          checkpoint: "Anime Illustrator",
           checkpointDifferent: false,
           missingResources: [],
         };

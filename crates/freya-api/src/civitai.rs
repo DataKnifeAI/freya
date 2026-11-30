@@ -1627,6 +1627,19 @@ fn parse_community_image(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let username = item
+        .get("username")
+        .and_then(|u| u.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            item.pointer("/user/username")
+                .and_then(|u| u.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
     Some(CommunityImage {
         id,
         post_id: item.get("postId").and_then(value_i64).filter(|n| *n > 0),
@@ -1641,6 +1654,7 @@ fn parse_community_image(
         url: url.clone(),
         thumbnail_url: url.as_deref().map(civitai_preview_url),
         media_type,
+        username,
         nsfw,
         nsfw_level,
         civitai_url: community_image_page(id, link_version, nsfw),
@@ -2382,6 +2396,7 @@ mod tests {
                 url: Some("https://image.civitai.com/x/a/original=true/a.jpeg".into()),
                 thumbnail_url: Some("https://image.civitai.com/x/a/width=768/a.jpeg".into()),
                 media_type: Some("image".into()),
+                username: Some("alice".into()),
                 nsfw: false,
                 nsfw_level: None,
                 civitai_url: "https://civitai.com/images/1".into(),
@@ -2406,6 +2421,7 @@ mod tests {
                 url: Some("https://image.civitai.com/x/a/width=512/a.jpeg".into()),
                 thumbnail_url: None,
                 media_type: Some("image".into()),
+                username: None,
                 nsfw: false,
                 nsfw_level: None,
                 civitai_url: "https://civitai.com/images/2".into(),
@@ -2430,6 +2446,7 @@ mod tests {
                 url: Some("https://image.civitai.com/x/b/original=true/b.jpeg".into()),
                 thumbnail_url: None,
                 media_type: Some("image".into()),
+                username: None,
                 nsfw: false,
                 nsfw_level: None,
                 civitai_url: "https://civitai.com/images/1".into(),
@@ -2840,6 +2857,7 @@ mod tests {
                     "id": 11,
                     "postId": 22,
                     "type": "image",
+                    "username": "harbor-artist",
                     "nsfw": false,
                     "nsfwLevel": "None",
                     "width": 768,
@@ -2890,6 +2908,7 @@ mod tests {
         assert_eq!(video.media_type.as_deref(), Some("video"));
         assert!(video.url.as_deref().unwrap().ends_with("61422271.mp4"));
         assert_eq!(sfw[0].prompt.as_deref(), Some("red hair, smile"));
+        assert_eq!(sfw[0].username.as_deref(), Some("harbor-artist"));
         assert_eq!(sfw[0].negative_prompt.as_deref(), Some("lowres"));
         assert_eq!(sfw[0].sampler.as_deref(), Some("Euler a"));
         assert_eq!(sfw[0].steps, Some(23));
@@ -3473,6 +3492,9 @@ pub struct CommunityImage {
     /// Civitai item type (`image`, `video`, …) when present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media_type: Option<String>,
+    /// Post author username when Civitai includes it (for gallery Author filter).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
     #[serde(default)]
     pub nsfw: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
