@@ -187,6 +187,19 @@ body { margin: 0; min-height: 100vh; background: var(--paper); color: var(--pape
 .login-title {
   margin: 0; font-family: var(--font-display); font-size: 1.35rem; font-weight: 600;
 }
+.login-lead {
+  margin: 0; font-size: 0.82rem; line-height: 1.4; color: var(--chrome-muted);
+}
+.login-sso { width: 100%; justify-content: center; }
+.login-divider {
+  display: flex; align-items: center; gap: 0.65rem; margin: 0.15rem 0;
+  color: var(--chrome-muted); font-size: 0.68rem; letter-spacing: 0.06em; text-transform: uppercase;
+}
+.login-divider::before,
+.login-divider::after {
+  content: ""; flex: 1; height: 1px; background: var(--chrome-line);
+}
+.login-admin { display: flex; flex-direction: column; gap: 0.75rem; }
 .login-field {
   display: flex; flex-direction: column; gap: 0.3rem; font-size: 0.78rem; color: var(--chrome-muted);
 }

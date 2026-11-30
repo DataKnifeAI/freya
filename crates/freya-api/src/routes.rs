@@ -7008,6 +7008,8 @@ pub struct AuthStatusResponse {
     pub api_token_configured: bool,
     pub open_router_configured: bool,
     pub admin_username: String,
+    /// Authentik ForwardAuth SSO button is available (Traefik outpost start URL).
+    pub sso_available: bool,
     pub note: String,
 }
 
@@ -7031,6 +7033,9 @@ pub async fn auth_status(State(state): State<AppState>) -> Json<AuthStatusRespon
         } else {
             cfg.admin_user.clone()
         },
+        // Lab always offers the Authentik button; local/dev without outpost still
+        // shows it (start URL 404s harmlessly if ForwardAuth is absent).
+        sso_available: true,
         note,
     })
 }
@@ -7094,6 +7099,73 @@ pub async fn auth_login(
         username: admin_user,
         note: "Signed in.".into(),
     }))
+}
+
+/// Authentik ForwardAuth callback: Traefik injects `X-authentik-username` after SSO.
+/// Returns a tiny HTML bootstrap that stores the studio bearer and returns to `/`.
+pub async fn auth_sso(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
+    let username = headers
+        .get("x-authentik-username")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string();
+    if username.is_empty() {
+        return Err(ApiError::Unauthorized(
+            "Authentik session missing — use Sign in with Authentik from the login page".into(),
+        ));
+    }
+    let display = headers
+        .get("x-authentik-name")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(username.as_str())
+        .to_string();
+
+    let mut token = {
+        let cfg = state.config.read().await;
+        cfg.api_token.trim().to_string()
+    };
+    if token.is_empty() {
+        token = generate_api_token();
+        {
+            let mut cfg = state.config.write().await;
+            cfg.api_token = token.clone();
+        }
+        let _ = state.persist_secrets().await;
+        let _ = crate::k8s_secret::try_sync_api_token_secret(&token).await;
+    }
+
+    let token_json = serde_json::to_string(&token).unwrap_or_else(|_| "\"\"".into());
+    let user_json = serde_json::to_string(&username).unwrap_or_else(|_| "\"\"".into());
+    let name_json = serde_json::to_string(&display).unwrap_or_else(|_| "\"\"".into());
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"/><title>Freya SSO</title></head>
+<body>
+<p>Signing in…</p>
+<script>
+try {{
+  localStorage.setItem("freya.apiToken", {token_json});
+  localStorage.setItem("freya.username", {user_json});
+  localStorage.setItem("freya.displayName", {name_json});
+}} catch (e) {{}}
+location.replace("/");
+</script>
+</body></html>"#
+    );
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(html))
+        .map_err(|e| ApiError::Unavailable(format!("SSO response build failed: {e}")))
 }
 
 fn const_eq_str(a: &str, b: &str) -> bool {
