@@ -3480,7 +3480,11 @@ function installedGalleryContextLora(ctx, installed) {
 
 function communityCheckpointLine(item) {
   if (!item?.checkpoint) return "";
-  if (item.kind === "community-image") return String(item.checkpoint);
+  // Image favorites omit install flags; live gallery rows keep installed/different.
+  const hasInstallStatus =
+    typeof item.checkpointInstalled === "boolean" ||
+    typeof item.checkpointDifferent === "boolean";
+  if (!hasInstallStatus) return String(item.checkpoint);
   return [
     item.checkpoint,
     item.checkpointDifferent ? "different" : "",
@@ -6472,6 +6476,8 @@ export default function App() {
     }
     const concurrency = Math.min(3, need.length);
     let cursor = 0;
+    /** @type {{ fav: object, live: object }[]} */
+    const merges = [];
     const worker = async () => {
       while (cursor < need.length) {
         const fav = need[cursor++];
@@ -6496,25 +6502,31 @@ export default function App() {
             fav.versionId ?? model.versionId,
             fav.fileId ?? model.fileId,
           );
-          setFavorites((prev) => {
-            let changed = false;
-            const next = prev.map((f) => {
-              if (!favoriteAssetsMatch(f, live) && !favoriteAssetsMatch(f, fav)) return f;
-              const merged = mergeFavoriteFromLive(f, live);
-              if (merged !== f) changed = true;
-              return merged;
-            });
-            if (!changed) return prev;
-            writeFavorites(next);
-            void persistStudio({ favorites: next });
-            return next;
-          });
+          merges.push({ fav, live });
         } catch {
           /* ignore per-favorite resolve failures */
         }
       }
     };
     await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    if (!merges.length) return;
+    // One state write + one studio persist so concurrent hydrates cannot clobber.
+    setFavorites((prev) => {
+      let changed = false;
+      let next = prev;
+      for (const { fav, live } of merges) {
+        next = next.map((f) => {
+          if (!favoriteAssetsMatch(f, live) && !favoriteAssetsMatch(f, fav)) return f;
+          const merged = mergeFavoriteFromLive(f, live);
+          if (merged !== f) changed = true;
+          return merged;
+        });
+      }
+      if (!changed) return prev;
+      writeFavorites(next);
+      void persistStudio({ favorites: next });
+      return next;
+    });
   };
 
   const cancelDownloadJob = async (id) => {

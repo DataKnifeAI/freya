@@ -1386,9 +1386,27 @@ html.chat-busy, html.chat-busy * { cursor: none !important; }
   overflow-y: auto;
   max-height: 100%;
 }
+/* Stacked: cap the preview row so details stay reachable and scroll. */
 @media (max-width: 860px) {
   .civitai-asset-modal-main {
     grid-template-columns: 1fr;
+    grid-template-rows: minmax(0, 42%) minmax(0, 1fr);
+    overflow: hidden;
+  }
+  .civitai-asset-modal .civitai-modal-gallery {
+    height: auto;
+    max-height: 100%;
+  }
+  .civitai-asset-modal .civitai-modal-gallery > img,
+  .civitai-asset-modal .civitai-modal-gallery > video,
+  .civitai-asset-modal .civitai-modal-gallery .community-media {
+    height: auto;
+    max-height: 100%;
+  }
+  .civitai-asset-modal .civitai-modal-body {
+    overflow-y: auto;
+    max-height: 100%;
+    min-height: 0;
   }
 }
 .library-filter-bar {
