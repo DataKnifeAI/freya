@@ -1995,8 +1995,22 @@ const IconLogout = () => (
     <path d="M15 16l4-4-4-4M10 12h9" />
   </Svg>
 );
-/** Authentik ForwardAuth outpost path (Traefik middleware). */
+/** Authentik ForwardAuth outpost paths (Traefik). Login starts here; SSO lands on /v1/auth/sso. */
 const AUTHENTIK_SIGN_OUT = "/outpost.goauthentik.io/sign_out";
+const AUTHENTIK_START = "/outpost.goauthentik.io/start";
+const SSO_CALLBACK_PATH = "/v1/auth/sso";
+
+function readStoredUsername() {
+  try {
+    return (
+      (typeof localStorage !== "undefined" &&
+        (localStorage.getItem("freya.displayName") || localStorage.getItem("freya.username"))) ||
+      ""
+    );
+  } catch {
+    return "";
+  }
+}
 const IconSearch = () => (
   <Svg>
     <circle cx="11" cy="11" r="6.5" />
@@ -3518,6 +3532,7 @@ export default function App() {
   const [loginPass, setLoginPass] = useState("");
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState("");
+  const [sessionUser, setSessionUser] = useState(readStoredUsername);
   const [authCta, setAuthCta] = useState("");
   const [guidelinesAcked, setGuidelinesAcked] = useState(readGuidelinesAck);
   const [savedMsg, setSavedMsg] = useState("");
@@ -4200,8 +4215,12 @@ export default function App() {
         body: JSON.stringify({ username: loginUser, password: loginPass }),
       });
       const tok = res.token || "";
+      const who = res.username || loginUser || "admin";
       localStorage.setItem("freya.apiToken", tok);
+      localStorage.setItem("freya.username", who);
+      localStorage.removeItem("freya.displayName");
       setStudioToken(tok);
+      setSessionUser(who);
       setLoginPass("");
       setShowLogin(false);
       setAuthCta("");
@@ -4215,6 +4234,16 @@ export default function App() {
     }
   };
 
+  /** Coder/Rancher-style: leave Freya login, Authentik, then /v1/auth/sso mints the bearer. */
+  const startAuthentikSso = () => {
+    if (mock) {
+      setLoginError("Authentik SSO is not available in mock mode.");
+      return;
+    }
+    const rd = encodeURIComponent(`${window.location.origin}${SSO_CALLBACK_PATH}`);
+    window.location.assign(`${AUTHENTIK_START}?rd=${rd}`);
+  };
+
   const acceptGuidelines = () => {
     persistGuidelinesAck();
     setGuidelinesAcked(true);
@@ -4223,7 +4252,10 @@ export default function App() {
 
   const signOut = () => {
     localStorage.removeItem("freya.apiToken");
+    localStorage.removeItem("freya.username");
+    localStorage.removeItem("freya.displayName");
     setStudioToken("");
+    setSessionUser("");
     setModelsCatalogReady(false);
     setAgentModels(PLACEHOLDER_AGENT_MODELS);
     setImageModels(PLACEHOLDER_IMAGE_MODELS);
@@ -7880,7 +7912,13 @@ export default function App() {
     if (tab === ADMIN_TAB && !signedIn) setTab("gallery");
   }, [tab, signedIn]);
   const needsSignIn = !mock && !signedIn;
+  // Login page first — do not send users through Authentik until they pick SSO.
+  useEffect(() => {
+    if (needsSignIn) setShowLogin(true);
+  }, [needsSignIn]);
   const needsGuidelinesAck = signedIn && !guidelinesAcked;
+  const topbarUserLabel = sessionUser || (signedIn ? "User" : "");
+  const ssoAvailable = authStatus?.ssoAvailable !== false;
   const openRouterOk =
     settings?.openRouterConfigured === true ||
     (settings == null && authStatus?.openRouterConfigured === true);
@@ -7959,42 +7997,60 @@ export default function App() {
 
       {showLogin && !mock && (
         <div className="login-overlay" role="dialog" aria-modal="true" aria-label="Studio sign in">
-          <form className="login-card" onSubmit={submitLogin}>
+          <div className="login-card">
             <h2 className="login-title">Sign in</h2>
-            <label className="login-field">
-              Username
-              <input
-                value={loginUser}
-                onChange={(e) => setLoginUser(e.target.value)}
-                autoComplete="username"
-                disabled={loginBusy}
-              />
-            </label>
-            <label className="login-field">
-              Password
-              <input
-                type="password"
-                value={loginPass}
-                onChange={(e) => setLoginPass(e.target.value)}
-                autoComplete="current-password"
-                disabled={loginBusy}
-              />
-            </label>
-            {loginError && <p className="err">{loginError}</p>}
-            <div className="login-actions">
-              <button type="submit" className="primary" disabled={loginBusy || !loginPass.trim()}>
-                {loginBusy ? "Signing in…" : "Sign in"}
-              </button>
+            <p className="login-lead">Choose Authentik SSO or the studio admin account.</p>
+            {ssoAvailable && (
               <button
                 type="button"
-                className="ghost"
+                className="primary login-sso"
                 disabled={loginBusy}
-                onClick={() => setShowLogin(false)}
+                onClick={startAuthentikSso}
               >
-                Cancel
+                Sign in with Authentik
               </button>
+            )}
+            <div className="login-divider" role="separator">
+              <span>or admin</span>
             </div>
-          </form>
+            <form className="login-admin" onSubmit={submitLogin}>
+              <label className="login-field">
+                Username
+                <input
+                  value={loginUser}
+                  onChange={(e) => setLoginUser(e.target.value)}
+                  autoComplete="username"
+                  disabled={loginBusy}
+                />
+              </label>
+              <label className="login-field">
+                Password
+                <input
+                  type="password"
+                  value={loginPass}
+                  onChange={(e) => setLoginPass(e.target.value)}
+                  autoComplete="current-password"
+                  disabled={loginBusy}
+                />
+              </label>
+              {loginError && <p className="err">{loginError}</p>}
+              <div className="login-actions">
+                <button type="submit" className="ghost" disabled={loginBusy || !loginPass.trim()}>
+                  {loginBusy ? "Signing in…" : "Admin sign in"}
+                </button>
+                {!needsSignIn && (
+                  <button
+                    type="button"
+                    className="ghost"
+                    disabled={loginBusy}
+                    onClick={() => setShowLogin(false)}
+                  >
+                    Cancel
+                  </button>
+                )}
+              </div>
+            </form>
+          </div>
         </div>
       )}
 
@@ -8071,23 +8127,24 @@ export default function App() {
             </span>
           )}
           <span className="topbar-mode">{AUTOMATION_LABELS[automationMode]}</span>
-          {/* Stub until GET /v1/auth/me (or OIDC) returns the real Authentik identity. */}
-          <div className="topbar-user" title="SSO identity stub — replace when /v1/auth/me lands">
-            <span className="topbar-user-avatar" aria-hidden="true">
-              <IconUser />
-            </span>
-            <span className="topbar-user-name">User</span>
-            <button
-              type="button"
-              className="topbar-logout"
-              onClick={ssoSignOut}
-              title="Sign out"
-              aria-label="Sign out"
-            >
-              <IconLogout />
-              <span>Logout</span>
-            </button>
-          </div>
+          {signedIn && (
+            <div className="topbar-user" title={topbarUserLabel || "Signed in"}>
+              <span className="topbar-user-avatar" aria-hidden="true">
+                <IconUser />
+              </span>
+              <span className="topbar-user-name">{topbarUserLabel || "User"}</span>
+              <button
+                type="button"
+                className="topbar-logout"
+                onClick={ssoSignOut}
+                title="Sign out"
+                aria-label="Sign out"
+              >
+                <IconLogout />
+                <span>Logout</span>
+              </button>
+            </div>
+          )}
         </div>
       </header>
 

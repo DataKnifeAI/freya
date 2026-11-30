@@ -2140,6 +2140,7 @@ export async function mockApi(path, opts = {}) {
       apiTokenConfigured: Boolean(state.settings.apiTokenConfigured),
       openRouterConfigured: Boolean(state.settings.openRouterConfigured),
       adminUsername: state.mockAdminUser || "admin",
+      ssoAvailable: false,
       note: "Mock mode — sign-in optional.",
     };
   }

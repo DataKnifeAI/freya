@@ -146,6 +146,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/v1/health", get(routes::health))
         .route("/v1/auth/status", get(routes::auth_status))
         .route("/v1/auth/login", post(routes::auth_login))
+        // Public: Traefik ForwardAuth must sit in front of this path and inject
+        // X-authentik-* before the handler runs (see Freya HTTPRoute).
+        .route("/v1/auth/sso", get(routes::auth_sso))
         .merge(protected)
         .layer(cors)
         .layer(TraceLayer::new_for_http())
