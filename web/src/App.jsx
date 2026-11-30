@@ -7119,19 +7119,41 @@ export default function App() {
       previewResult.artifactId === gallery[0]?.id ||
       previewResult.artifactId === gallery[0]?.artifactId);
 
-  /** Items already shown in the feature / session-set preview — omit from the wall below. */
+  /**
+   * Parent Gallery tile grid shows every saved work. Session-set batch tiles are rendered
+   * separately; omit those ids from the wall so they are not duplicated. Do NOT omit the
+   * selected/latest preview — it stays in the grid with `.selected` + under-image controls.
+   */
   const galleryPreviewIds = new Set();
   if (batchResults.length > 1) {
     for (const r of batchResults) {
       if (r?.artifactId) galleryPreviewIds.add(r.artifactId);
     }
-  } else if (previewResult?.artifactId) {
-    galleryPreviewIds.add(previewResult.artifactId);
   }
   const galleryWallItems = gallery.filter((g) => {
     const id = g.id || g.artifactId;
     return id && !galleryPreviewIds.has(id);
   });
+  /** Include an in-session preview that is not yet (or no longer) in `gallery`. */
+  const galleryGridItems = (() => {
+    const items = galleryWallItems.slice();
+    const pid = previewResult?.artifactId;
+    if (
+      previewResult &&
+      batchResults.length <= 1 &&
+      pid &&
+      !galleryPreviewIds.has(pid) &&
+      !items.some((g) => (g.id || g.artifactId) === pid)
+    ) {
+      items.unshift({
+        ...previewResult,
+        id: pid,
+        artifactId: pid,
+        url: previewResult.url,
+      });
+    }
+    return items;
+  })();
 
   const selectGalleryPreview = (g) => {
     const next = galleryToResult(g);
@@ -9305,34 +9327,6 @@ export default function App() {
         </section>
       )}
 
-      {tab === "gallery" && previewResult && batchResults.length <= 1 && galleryWallItems.length === 0 && (
-        <section className="salon salon-single">
-          <div className="salon-head">
-            <span className="t-kind">{previewIsLatest ? "Latest image" : "Selected image"}</span>
-          </div>
-          <ul className="agent-gallery-list">
-            <li
-              className={`agent-gallery-tile salon-gallery-tile selected`}
-            >
-              <button
-                type="button"
-                className="agent-gallery-shot"
-                onClick={() => setGalleryDetail(previewResult)}
-              >
-                <MediaFigure
-                  item={previewResult}
-                  src={previewResult.url}
-                  alt={previewResult.enhancedPrompt || previewResult.prompt || prompt}
-                />
-              </button>
-              <div className="agent-gallery-tile-actions">
-                {renderFreyaGalleryActions(previewResult)}
-              </div>
-            </li>
-          </ul>
-        </section>
-      )}
-
       <nav className="tabs" aria-label="Studio sections">
         {visibleTabs.map((t) => (
           <button
@@ -10205,19 +10199,27 @@ export default function App() {
         </section>
       )}
 
-      {tab === "gallery" && galleryWallItems.length > 0 && (
+      {tab === "gallery" && galleryGridItems.length > 0 && (
         <section className="panel salon">
           <div className="salon-head">
-            <span className="t-kind">Gallery</span>
-            <p className="salon-sub">Select a work to inspect it. Remix loads its settings for another pass.</p>
+            <span className="t-kind">
+              {previewResult
+                ? previewIsLatest
+                  ? "Gallery · latest selected"
+                  : "Gallery · selected"
+                : "Gallery"}
+            </span>
+            <p className="salon-sub">
+              Select a work to inspect it. Remix loads its settings for another pass.
+            </p>
           </div>
           <ul className="agent-gallery-list" aria-label="Gallery wall">
-            {galleryWallItems.map((g) => {
-              const selected = previewResult?.artifactId === g.id;
+            {galleryGridItems.map((g) => {
+              const selected = previewResult?.artifactId === (g.id || g.artifactId);
               const asResult = galleryToResult(g) || g;
               return (
                 <li
-                  key={g.id}
+                  key={g.id || g.artifactId}
                   className={`agent-gallery-tile salon-gallery-tile${selected ? " selected" : ""}`}
                 >
                   <button

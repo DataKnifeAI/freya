@@ -1508,9 +1508,13 @@ a.civitai-open-link.civitai-link-sfw:hover {
 }
 .civitai-modal-thumbs { gap: 0.35rem; }
 .civitai-modal-thumbs button {
+  position: relative;
   padding: 0; width: 56px; height: 56px; overflow: hidden; border: 1px solid var(--chrome-line);
 }
-.civitai-modal-thumbs img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.civitai-modal-thumbs img,
+.civitai-modal-thumbs video {
+  width: 100%; height: 100%; object-fit: cover; display: block;
+}
 .civitai-modal-body { display: grid; gap: 0.55rem; }
 .civitai-modal-body p { margin: 0; font-size: 0.88rem; line-height: 1.45; }
 .civitai-variant-picks {
