@@ -684,21 +684,21 @@ pub struct LocalAsset {
 }
 
 fn local_asset_hash(asset: &Value) -> Option<String> {
-    let accept = |raw: &str| -> Option<String> {
+    fn accept(raw: &str) -> Option<String> {
         let hex = raw.trim().rsplit([':', '/']).next().unwrap_or(raw).trim();
         if hex.len() < 10 || hex.len() > 128 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
             return None;
         }
         Some(hex.to_ascii_lowercase())
-    };
+    }
     for key in ["hash", "sha256", "autoV2", "autoV3"] {
-        if let Some(token) = asset.get(key).and_then(|v| v.as_str()).and_then(&accept) {
+        if let Some(token) = asset.get(key).and_then(|v| v.as_str()).and_then(accept) {
             return Some(token);
         }
     }
     let hashes = asset.get("hashes")?.as_object()?;
     for key in ["SHA256", "sha256", "AutoV2", "autoV2", "AutoV3", "autoV3"] {
-        if let Some(token) = hashes.get(key).and_then(|v| v.as_str()).and_then(&accept) {
+        if let Some(token) = hashes.get(key).and_then(|v| v.as_str()).and_then(accept) {
             return Some(token);
         }
     }

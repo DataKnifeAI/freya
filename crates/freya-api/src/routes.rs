@@ -985,7 +985,73 @@ fn infer_chat_plan(message: &str) -> (String, Vec<PlannedAction>) {
         });
     }
 
-    if wants_image_intent(message) || crate::genmeta::wants_reuse(message) {
+    // Pin / unpin fallback when the LLM path is unavailable.
+    if crate::draft::looks_like_asset_tool_intent(message)
+        && (m.contains("pin") || m.contains("unpin"))
+    {
+        let unpin = m.contains("unpin");
+        let name = {
+            // Prefer a *.safetensors token, else a quoted name, else a short subject.
+            let file = message
+                .split_whitespace()
+                .find(|t| t.to_ascii_lowercase().contains(".safetensors"))
+                .map(|t| {
+                    t.trim_matches(|c: char| {
+                        !c.is_ascii_alphanumeric() && c != '.' && c != '_' && c != '-'
+                    })
+                    .to_string()
+                });
+            file.filter(|f| !f.is_empty())
+                .unwrap_or_else(|| subject_query(message).chars().take(80).collect::<String>())
+        };
+        let path = if name.to_ascii_lowercase().ends_with(".safetensors") {
+            if name.starts_with("loras/") {
+                name.clone()
+            } else {
+                format!("loras/{name}")
+            }
+        } else if name.is_empty() {
+            String::new()
+        } else {
+            format!("loras/{}.safetensors", name.replace([' ', '/'], "_"))
+        };
+        let mut args = json!({
+            "modelType": "LORA",
+        });
+        if !name.is_empty() {
+            args["name"] = json!(name);
+        }
+        if !path.is_empty() {
+            args["path"] = json!(path);
+        }
+        // Optional scale: "weight 0.7" / "scale 0.8"
+        if let Some(scale) = m
+            .split_whitespace()
+            .skip_while(|w| !matches!(*w, "weight" | "scale" | "at"))
+            .nth(1)
+            .and_then(|s| {
+                s.trim_matches(|c: char| !c.is_ascii_digit() && c != '.')
+                    .parse::<f64>()
+                    .ok()
+            })
+        {
+            if (0.0..=2.0).contains(&scale) {
+                args["scale"] = json!(scale);
+            }
+        }
+        actions.push(PlannedAction {
+            action_type: if unpin {
+                "unpin_lora".into()
+            } else {
+                "pin_lora".into()
+            },
+            args,
+        });
+    }
+
+    if !crate::draft::looks_like_asset_tool_intent(message)
+        && (wants_image_intent(message) || crate::genmeta::wants_reuse(message))
+    {
         if m.contains("run session") || m.contains("variations") || m.contains("batch") {
             let mut args = json!({ "goal": message });
             stamp_gen_args(&mut args, message);
@@ -2829,7 +2895,10 @@ async fn execute_chat_action(
             if let Some(msg) = reject_secret_fields(&action.args) {
                 return action_error(ty, &action.args, msg);
             }
-            let card = crate::studio::asset_from_action_args(&action.args);
+            let mut card = crate::studio::asset_from_action_args(&action.args);
+            // Agent often names a model id / filename without path or modelType.
+            // Fill from the worker library so sanitize_card / session pins succeed.
+            card = enrich_pin_card_from_installed(state, card).await;
             let mut err = None;
             {
                 let mut cfg = state.config.write().await;
@@ -4583,7 +4652,8 @@ async fn chat_run(
                         return flow != crate::draft::Flow::Interview
                             || crate::draft::wants_generate_anyway(&req.message);
                     }
-                    if crate::router::message_is_chat_not_media(&req.message)
+                    if (crate::router::message_is_chat_not_media(&req.message)
+                        || crate::draft::looks_like_asset_tool_intent(&req.message))
                         && !crate::draft::wants_generate_anyway(&req.message)
                     {
                         return false;
@@ -5091,6 +5161,149 @@ fn session_lora_pins(loras: Vec<LoraIn>) -> Vec<LoraIn> {
             !(name.contains("checkpoint") && path.is_empty())
         })
         .collect()
+}
+
+/// Fill missing path / modelType / ids on a pin_lora card from Installed worker assets.
+async fn enrich_pin_card_from_installed(state: &AppState, mut card: Value) -> Value {
+    let path = card
+        .get("path")
+        .or_else(|| card.get("destPath"))
+        .and_then(|p| p.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let model_type = card
+        .get("modelType")
+        .or_else(|| card.get("kind"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let has_path = !path.is_empty();
+    let has_type = !model_type.is_empty();
+    if has_path && has_type {
+        return card;
+    }
+
+    let installed = installed_asset_values(state).await;
+    if installed.is_empty() {
+        // Default type so name-only pins still sanitize as LoRA.
+        if !has_type {
+            if let Some(obj) = card.as_object_mut() {
+                obj.insert("modelType".into(), json!("LORA"));
+            }
+        }
+        return card;
+    }
+
+    let name = card
+        .get("name")
+        .and_then(|n| n.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let model_id = card
+        .get("modelId")
+        .and_then(|x| json_i64(Some(x)))
+        .or_else(|| card.get("id").and_then(|x| json_i64(Some(x))));
+    let version_id = card.get("versionId").and_then(|x| json_i64(Some(x)));
+    let file_hint = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(name.as_str())
+        .trim_end_matches(".safetensors")
+        .to_string();
+
+    let hit = installed.iter().find(|a| {
+        let a_mid = a.get("modelId").and_then(|x| json_i64(Some(x)));
+        let a_vid = a.get("versionId").and_then(|x| json_i64(Some(x)));
+        if model_id.is_some() && a_mid == model_id {
+            return true;
+        }
+        if version_id.is_some() && a_vid == version_id {
+            return true;
+        }
+        let a_path = a.get("path").and_then(|p| p.as_str()).unwrap_or("");
+        if has_path && a_path == path {
+            return true;
+        }
+        if !file_hint.is_empty() {
+            let a_name = a
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let a_file = a_path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or("")
+                .trim_end_matches(".safetensors")
+                .to_ascii_lowercase();
+            if a_file == file_hint || a_name.contains(&file_hint) || file_hint.contains(&a_file) {
+                return true;
+            }
+        }
+        false
+    });
+
+    let Some(hit) = hit else {
+        if !has_type {
+            if let Some(obj) = card.as_object_mut() {
+                obj.insert("modelType".into(), json!("LORA"));
+            }
+        }
+        return card;
+    };
+
+    if let Some(obj) = card.as_object_mut() {
+        if !has_path {
+            if let Some(p) = hit.get("path").and_then(|p| p.as_str()) {
+                obj.insert("path".into(), json!(p));
+            }
+        }
+        if !has_type {
+            let t = hit
+                .get("modelType")
+                .or_else(|| hit.get("kind"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("LORA");
+            obj.insert("modelType".into(), json!(t));
+        }
+        if obj
+            .get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("")
+            .is_empty()
+        {
+            if let Some(n) = hit.get("name").and_then(|n| n.as_str()) {
+                obj.insert("name".into(), json!(n));
+            }
+        }
+        if obj.get("baseModel").is_none() {
+            if let Some(b) = hit.get("baseModel").and_then(|b| b.as_str()) {
+                obj.insert("baseModel".into(), json!(b));
+            }
+        }
+        if obj.get("modelId").is_none() {
+            if let Some(id) = hit.get("modelId").and_then(|x| json_i64(Some(x))) {
+                obj.insert("modelId".into(), json!(id));
+            }
+        }
+        if obj.get("versionId").is_none() {
+            if let Some(id) = hit.get("versionId").and_then(|x| json_i64(Some(x))) {
+                obj.insert("versionId".into(), json!(id));
+            }
+        }
+        if obj.get("thumbnailUrl").is_none() {
+            if let Some(u) = hit.get("thumbnailUrl").and_then(|u| u.as_str()) {
+                obj.insert("thumbnailUrl".into(), json!(u));
+            }
+        }
+        if obj.get("scale").is_none() {
+            obj.insert("scale".into(), json!(1.0));
+        }
+    }
+    card
 }
 
 pub async fn generate(

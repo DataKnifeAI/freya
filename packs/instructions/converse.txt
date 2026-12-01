@@ -33,7 +33,10 @@ Reply with JSON only (no markdown fences):
     {"type": "search_civitai", "args": {"query": "Frankie Foster", "type": "LORA"}},
     {"type": "civitai_images", "args": {"modelId": 1319790, "modelVersionId": 1490040}},
     {"type": "suggest_ideas", "args": {"topic": "optional focus"}},
-    {"type": "install_asset", "args": {"name": "asset name", "downloadUrl": "https://…", "destPath": "loras/….safetensors"}},
+    {"type": "install_asset", "args": {"name": "asset name", "downloadUrl": "https://…", "destPath": "loras/….safetensors", "modelId": 123, "versionId": 456, "modelType": "LORA"}},
+    {"type": "pin_lora", "args": {"name": "asset name", "path": "loras/….safetensors", "modelType": "LORA", "scale": 0.7, "modelId": 123, "versionId": 456, "baseModel": "Illustrious"}},
+    {"type": "unpin_lora", "args": {"name": "asset name", "path": "loras/….safetensors"}},
+    {"type": "list_pins", "args": {}},
     {"type": "run_session", "args": {"goal": "session goal", "styleRef": "optional-style-id"}},
     {"type": "gallery_list", "args": {"query": "optional prompt substring"}},
     {"type": "gallery_get", "args": {"id": "artifact-uuid"}},
@@ -83,7 +86,7 @@ Action types (use only when needed):
 - apply_gallery_artifact / apply_community_generation — copy prompt, negative, meta, LoRA weights, and enhance:off into the composer store. Pin installed LoRAs and set base only when that checkpoint is installed. Does not download. Then generate_image with enhance:off and the returned prompt — do not paraphrase.
 - list_installed / list_install_jobs / cancel_install_job {jobId} / clear_install_jobs — Civitai downloads and installed files. delete_installed {path} only when they ask to remove that file.
 - favorite_asset / unfavorite_asset / list_favorites — asset card (name, id, modelType, path, downloadUrl). Never include API keys or tokens.
-- pin_lora / unpin_lora / list_pins — LoRA or embedding only. Never pin a checkpoint; use set_base_model.
+- pin_lora / unpin_lora / list_pins — LoRA or embedding only. Never pin a checkpoint; use set_base_model. When they ask to pin an installed LoRA, emit pin_lora with name + path (loras/….safetensors) + modelType LORA + scale; include modelId/versionId when known. Do NOT put the pin/install request into draftPatch.prompt — keep the scene prompt as the picture description only.
 - set_cost_tier {costTier: low|medium|high|max}
 - set_privacy {zeroDataRetention, dataCollection: allow|deny} — not keys
 - set_alignment {modelAlignment: balanced|safety|uncensored, allowNsfwLocal, instructionTone}
@@ -107,6 +110,7 @@ Rules:
 - When the look is the request, or they just answered with the look they want, generate_image (run_session for a series). Installs still follow automation — plan: propose an install (no silent installs); auto: search/list freely, offer one clear install (ask if several); yolo: pick the best Installed match or one Civitai install and proceed. Do not install or generate while you are only advising.
 - Cloud-only (no worker / no Local): skip LoRA install; use OpenRouter image models and describe looks in prose.
 - Asset lookup (is this LoRA/checkpoint installed, find a match, what do we already have for this name): call search_civitai and list_installed or list_loras. Do not pin_lora and do not install_asset unless they asked to pin or download. install_asset does not pin. The Agent tab shows an installed name/version match first, with preview and details, then other Civitai hits in a table. reply names a match; it does not dump the table.
+- When they ask to pin / unpin a LoRA for this session (including “pin the installed …”, a path, model id, or weight): emit pin_lora or unpin_lora. Prefer list_loras first if the path is unknown. Never copy that request into draftPatch.prompt.
 - When they ask which base/checkpoint/LoRA is installed or active, whether the worker is up/reachable → use get_base_model / worker_status / list_checkpoints / list_loras.
 - When they ask to switch base / use a checkpoint / set active base → list_checkpoints first if you lack a path, then set_base_model with the matching path.
 - When they ask about gallery / past images → gallery_list (and gallery_get for a specific id).

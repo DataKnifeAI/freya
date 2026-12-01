@@ -340,6 +340,11 @@ pub fn is_ready_confirm(message: &str) -> bool {
 
 pub fn looks_like_delta(message: &str) -> bool {
     let m = message.to_ascii_lowercase();
+    // Pin / install / unpin are tool turns, not scene deltas — even when they
+    // say "add the LoRA". Keep them out of iterate prompt-append paths.
+    if looks_like_asset_tool_intent(message) {
+        return false;
+    }
     if genmeta::wants_reuse(&m) || genmeta::settings_command_only(message) {
         return true;
     }
@@ -379,6 +384,82 @@ pub fn looks_like_delta(message: &str) -> bool {
     DELTAS.iter().any(|d| m.contains(d))
 }
 
+/// True when the message is about pinning / unpinning / installing a LoRA (or
+/// similar adapter) rather than describing the scene. These must not merge into
+/// `draft.prompt` — they are tool turns (`pin_lora` / `install_asset`).
+pub fn looks_like_asset_tool_intent(message: &str) -> bool {
+    let m = message.trim().to_ascii_lowercase();
+    if m.is_empty() {
+        return false;
+    }
+    // Explicit pin / unpin phrasing (session LoRA pins).
+    if m.contains("unpin") {
+        return true;
+    }
+    if m.contains("pin the")
+        || m.contains("pin this")
+        || m.contains("pin that")
+        || m.contains("pin it")
+        || m.contains("pin my")
+        || m.contains("pin an ")
+        || m.contains("pin a ")
+        || m.contains("pin installed")
+        || m.contains("pin the installed")
+        || m.starts_with("pin ")
+        || m.contains(" please pin")
+        || m.contains(" and pin ")
+        || m.contains("then pin")
+        || m.contains("session pin")
+        || m.contains("pinned lora")
+        || m.contains("pin lora")
+        || m.contains("pin the lora")
+        || m.contains("pin this lora")
+        || m.contains("pin that lora")
+    {
+        // Avoid "pin" as in bowling / lapel pin scene briefs without adapter cues.
+        if m.contains("lora")
+            || m.contains("locon")
+            || m.contains("lycoris")
+            || m.contains("embedding")
+            || m.contains("adapter")
+            || m.contains("safetensors")
+            || m.contains("civitai")
+            || m.contains("model id")
+            || m.contains("model ")
+            || m.contains("weight")
+            || m.contains("session")
+            || m.contains("installed")
+            || m.contains("for this")
+            || m.contains("for the session")
+        {
+            return true;
+        }
+        if m.starts_with("pin ") && m.split_whitespace().count() <= 12 {
+            return true;
+        }
+    }
+    // Install / download adapter (not a scene).
+    let installish = m.contains("install ")
+        || m.contains("download ")
+        || m.contains("install the")
+        || m.contains("download the")
+        || m.contains("install it")
+        || m.contains("download it");
+    if installish
+        && (m.contains("lora")
+            || m.contains("locon")
+            || m.contains("lycoris")
+            || m.contains("embedding")
+            || m.contains("safetensors")
+            || m.contains("civitai")
+            || m.contains("adapter")
+            || m.contains("model"))
+    {
+        return true;
+    }
+    false
+}
+
 /// Classify readiness for this turn.
 pub fn classify(message: &str, draft: &GenerateDraft) -> Flow {
     let msg = message.trim();
@@ -403,7 +484,7 @@ pub fn classify(message: &str, draft: &GenerateDraft) -> Flow {
             Flow::Interview
         };
     }
-    if router::message_is_chat_not_media(msg) {
+    if router::message_is_chat_not_media(msg) || looks_like_asset_tool_intent(msg) {
         return Flow::Interview;
     }
     if (draft.has_prior_generate() || draft.has_scene()) && looks_like_delta(msg) {
@@ -454,7 +535,9 @@ pub fn merge_patch(base: &GenerateDraft, patch: &Value) -> GenerateDraft {
     }
     if let Some(s) = patch.get("prompt").and_then(|v| v.as_str()) {
         let t = s.trim();
-        if !t.is_empty() {
+        // Models sometimes paste pin/install instructions into draftPatch.prompt.
+        // Keep the assembled scene when the patch is clearly a tool turn.
+        if !t.is_empty() && !(looks_like_asset_tool_intent(t) && out.has_scene()) {
             out.prompt = t.to_string();
         }
     }
@@ -598,17 +681,28 @@ pub fn apply_message(draft: &GenerateDraft, message: &str, flow: Flow) -> Genera
     match flow {
         Flow::Interview => {
             // After a finished image, only a genuine new subject / “help me make …”
-            // ask replaces the assembled scene. Guidance and bare acks leave it alone.
+            // ask replaces the assembled scene. Guidance, pin/install tool turns,
+            // and bare acks leave it alone.
             let after_finished_image = draft.has_last_artifact()
                 && draft.status != "interviewing"
                 && draft.status != "ready";
-            if after_finished_image
-                && (is_ready_confirm(msg) || router::message_is_chat_not_media(msg))
-            {
+            let tool_or_guidance =
+                router::message_is_chat_not_media(msg) || looks_like_asset_tool_intent(msg);
+            if after_finished_image && (is_ready_confirm(msg) || tool_or_guidance) {
+                return out;
+            }
+            // Pin / install while interviewing: keep the scene; do not append tool text.
+            if looks_like_asset_tool_intent(msg) && out.has_scene() {
+                out.status = "interviewing".into();
                 return out;
             }
             let fresh_after_image = after_finished_image && looks_like_fresh_subject(msg);
             if fresh_after_image || out.prompt.trim().is_empty() {
+                // Empty draft + pin intent: leave prompt empty (tool turn, not a subject).
+                if looks_like_asset_tool_intent(msg) && !fresh_after_image {
+                    out.status = "interviewing".into();
+                    return out;
+                }
                 out.prompt = msg.to_string();
                 out.interview.pending = default_pending_topics(msg);
                 out.interview.answered.clear();
@@ -618,7 +712,7 @@ pub fn apply_message(draft: &GenerateDraft, message: &str, flow: Flow) -> Genera
                 && !prompt_already_contains(&out.prompt, msg)
                 && msg.split_whitespace().count() >= 2
                 && msg.split_whitespace().count() <= 24
-                && !router::message_is_chat_not_media(msg)
+                && !tool_or_guidance
                 && !is_ready_confirm(msg)
             {
                 out.prompt = format!("{}, {}", out.prompt.trim_end_matches('.'), msg);
@@ -642,7 +736,9 @@ pub fn apply_message(draft: &GenerateDraft, message: &str, flow: Flow) -> Genera
             }
         }
         Flow::Generate => {
-            if !genmeta::reuse_command_only(msg)
+            if looks_like_asset_tool_intent(msg) {
+                // Confirm of pin/install must not append tool prose into the scene.
+            } else if !genmeta::reuse_command_only(msg)
                 && !wants_generate_anyway(msg)
                 && !is_ready_confirm(msg)
             {
@@ -682,6 +778,9 @@ pub fn apply_message(draft: &GenerateDraft, message: &str, flow: Flow) -> Genera
         Flow::Iterate => {
             // Bare ack after an image: leave draft untouched (do not mark ready).
             if is_ready_confirm(msg) && !wants_generate_anyway(msg) {
+                return out;
+            }
+            if looks_like_asset_tool_intent(msg) {
                 return out;
             }
             if looks_like_delta(msg)
@@ -941,6 +1040,47 @@ mod tests {
             classify("help me decide on a pixel game asset", &d),
             Flow::Interview
         );
+    }
+
+    #[test]
+    fn pin_lora_intent_does_not_pollute_prompt() {
+        let d = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "cute slime enemy sprite for a 2D RPG".into(),
+            ..Default::default()
+        };
+        let pin = "Pin the installed Illustrious LoRA \"pixel_character_sprite_illustrious.safetensors\" (CivitAI model 1936887) for this session at weight 0.7. Trigger words if useful: pixel_character_sprite, pixel art.";
+        assert!(looks_like_asset_tool_intent(pin));
+        assert_eq!(classify(pin, &d), Flow::Interview);
+        let next = apply_message(&d, pin, Flow::Interview);
+        assert_eq!(next.prompt, d.prompt);
+        assert!(!next
+            .prompt
+            .to_ascii_lowercase()
+            .contains("pin the installed"));
+        // Confirm path (Generate flow) must not append either.
+        let after_confirm = apply_message(&d, pin, Flow::Generate);
+        assert_eq!(after_confirm.prompt, d.prompt);
+        // Model draftPatch with pin prose must not overwrite a scene.
+        let patched = merge_patch(
+            &d,
+            &serde_json::json!({ "prompt": pin, "status": "interviewing" }),
+        );
+        assert_eq!(patched.prompt, d.prompt);
+    }
+
+    #[test]
+    fn add_the_lora_pin_is_not_iterate_delta() {
+        let d = GenerateDraft {
+            prompt: "a pixel slime".into(),
+            last_artifact_id: Some("abc".into()),
+            status: "idle".into(),
+            ..Default::default()
+        };
+        let msg = "add the LoRA pixel_character_sprite and pin it for this session";
+        assert!(looks_like_asset_tool_intent(msg));
+        assert!(!looks_like_delta(msg));
+        assert_eq!(classify(msg, &d), Flow::Interview);
     }
 
     #[test]
