@@ -1549,8 +1549,149 @@ function noteSubjectLookup(reply, modality, loras, pinned = [], activeBase = "")
   return `${text}\n\nMatching assets are on the Agent tab (${names.join(", ")}) if you want to pin a LoRA or switch the base.`;
 }
 
+function emptyMockDraft() {
+  return {
+    status: "idle",
+    modality: "picture",
+    prompt: "",
+    enhance: null,
+    meta: {},
+    loras: [],
+    baseModel: null,
+    styleRef: null,
+    backend: "auto",
+    lastArtifactId: null,
+    interview: { answered: [], pending: [], notes: null },
+  };
+}
+
+function normalizeMockDraft(raw) {
+  const base = emptyMockDraft();
+  if (!raw || typeof raw !== "object") return base;
+  return {
+    ...base,
+    ...raw,
+    interview:
+      raw.interview && typeof raw.interview === "object"
+        ? {
+            answered: Array.isArray(raw.interview.answered) ? raw.interview.answered : [],
+            pending: Array.isArray(raw.interview.pending) ? raw.interview.pending : [],
+            notes: raw.interview.notes || null,
+          }
+        : base.interview,
+    loras: Array.isArray(raw.loras) ? raw.loras : [],
+    meta: raw.meta && typeof raw.meta === "object" ? raw.meta : {},
+  };
+}
+
+function wantsGenerateAnyway(message) {
+  const m = String(message || "").toLowerCase();
+  return [
+    "generate anyway",
+    "just generate",
+    "generate now",
+    "that's enough",
+    "thats enough",
+    "skip the questions",
+    "no more questions",
+  ].some((k) => m.includes(k));
+}
+
+function looksLikeSceneBrief(message) {
+  const t = String(message || "").trim();
+  if (!t || messageIsChatNotMedia(t)) return false;
+  const lower = t.toLowerCase();
+  const words = lower.split(/\s+/).filter(Boolean).length;
+  if (words < 8) return false;
+  const cues = [
+    " standing ",
+    " wearing ",
+    " in a ",
+    " in the ",
+    " portrait",
+    " pixel",
+    " sprite",
+    " game asset",
+    " lighting",
+    " forest",
+    " background",
+  ];
+  const padded = ` ${lower} `;
+  return cues.some((c) => padded.includes(c)) || words >= 16;
+}
+
+function looksLikeDelta(message) {
+  const m = String(message || "").toLowerCase();
+  return [
+    "make it ",
+    "same but ",
+    "same settings",
+    "same seed",
+    "add a ",
+    "add the ",
+    "variations",
+    "refine",
+    "at night",
+    "darker",
+    "brighter",
+  ].some((k) => m.includes(k));
+}
+
+function classifyMockFlow(message, draft) {
+  const msg = String(message || "").trim();
+  if (wantsGenerateAnyway(msg)) return "generate";
+  if (messageIsChatNotMedia(msg)) return "interview";
+  if ((draft?.lastArtifactId || (draft?.prompt || "").trim()) && looksLikeDelta(msg)) {
+    return "iterate";
+  }
+  const mediaAsk = directMediaAsk(msg);
+  if (mediaAsk === "picture" || mediaAsk === "series" || mediaAsk === "gif" || mediaAsk === "video") {
+    return "generate";
+  }
+  if (looksLikeSceneBrief(msg) || looksLikeTagPrompt(msg.toLowerCase())) return "generate";
+  const words = msg.split(/\s+/).filter(Boolean).length;
+  if (words <= 6) return "interview";
+  return draft?.lastArtifactId ? "iterate" : "interview";
+}
+
+function applyMockDraft(draft, message, flow) {
+  const next = normalizeMockDraft(draft);
+  const msg = String(message || "").trim();
+  if (!msg) return next;
+  if (flow === "interview") {
+    next.status = "interviewing";
+    if (!next.prompt.trim()) next.prompt = msg;
+    else if (msg.split(/\s+/).length <= 24 && !messageIsChatNotMedia(msg)) {
+      next.prompt = `${next.prompt.replace(/\.$/, "")}, ${msg}`;
+    }
+    if (!(next.interview.pending || []).length) {
+      next.interview.pending = ["setting", "mood"];
+    }
+    return next;
+  }
+  if (flow === "iterate" && looksLikeDelta(msg) && next.prompt.trim()) {
+    next.prompt = `${next.prompt.replace(/\.$/, "")}; ${msg}`;
+  } else if (!/^(go|yes|ok|okay|generate|just generate|generate anyway)$/i.test(msg)) {
+    next.prompt = msg;
+  }
+  next.status = "ready";
+  next.interview.pending = [];
+  return next;
+}
+
+function markMockGenerated(draft, prompt, artifactId) {
+  const next = normalizeMockDraft(draft);
+  if (prompt) next.prompt = prompt;
+  if (artifactId) next.lastArtifactId = artifactId;
+  next.status = "idle";
+  next.interview.pending = [];
+  return next;
+}
+
 function planChatActions(message, body) {
   const m = String(message || "").toLowerCase();
+  const draft = normalizeMockDraft(body?.session?.draft);
+  const flow = classifyMockFlow(message, draft);
   const actions = [];
   if (m.includes("suggest") || m.includes("idea") || m.includes("brainstorm")) {
     actions.push({ type: "suggest_ideas", args: { topic: message } });
@@ -1612,19 +1753,69 @@ function planChatActions(message, body) {
   else if (asksStatus) actions.push({ type: "worker_status", args: {} });
 
   const mediaAsk = directMediaAsk(message);
-  if (mediaAsk === "series" || (wantsImageIntent(message) && (m.includes("run session") || m.includes("variations") || m.includes("batch")))) {
-    actions.push({ type: "run_session", args: { goal: message } });
-  } else if (mediaAsk === "picture" || wantsImageIntent(message)) {
-    actions.push({ type: "generate_image", args: { prompt: message, batch: false } });
+  const allowGenerate =
+    flow === "generate" ||
+    flow === "iterate" ||
+    wantsGenerateAnyway(message);
+  if (allowGenerate) {
+    if (
+      mediaAsk === "series" ||
+      (wantsImageIntent(message) &&
+        (m.includes("run session") || m.includes("variations") || m.includes("batch")))
+    ) {
+      actions.push({ type: "run_session", args: { goal: message } });
+    } else if (
+      mediaAsk === "picture" ||
+      mediaAsk === "gif" ||
+      mediaAsk === "video" ||
+      looksLikeSceneBrief(message) ||
+      looksLikeTagPrompt(m) ||
+      flow === "iterate" ||
+      wantsGenerateAnyway(message)
+    ) {
+      const prompt =
+        flow === "iterate" && draft.prompt
+          ? `${draft.prompt.replace(/\.$/, "")}; ${message}`
+          : message;
+      if (mediaAsk === "gif" || mediaAsk === "video") {
+        actions.push({
+          type: "generate_video",
+          args: { prompt, modality: mediaAsk },
+        });
+      } else {
+        actions.push({
+          type: "generate_image",
+          args: {
+            prompt,
+            batch: false,
+            ...(looksLikeTagPrompt(m) ? { enhance: "off" } : {}),
+            ...(looksLikeDelta(message) && /same settings|same seed|redo|again/.test(m)
+              ? { reuse: true }
+              : {}),
+          },
+        });
+      }
+    }
+  } else if (flow === "interview") {
+    const q = subjectQuery(message);
+    if (q.length >= 2 && !actions.some((a) => a.type === "search_civitai")) {
+      actions.push({ type: "search_civitai", args: { query: q, type: "LORA" } });
+    }
   }
   let reply;
-  if (!actions.length) {
+  if (flow === "interview" && !actions.some((a) => a.type === "generate_image" || a.type === "run_session" || a.type === "generate_video")) {
+    reply =
+      "Let’s shape this into a generate draft. What setting or mood should we use — and should I pin a Civitai LoRA for the look?";
+  } else if (!actions.length) {
     reply =
       "Happy to talk through style, mood, and framing. Say the word when you want me to generate, search Civitai, tweak the worker base, or suggest ideas.";
-  } else if (actions.some((a) => a.type === "generate_image" || a.type === "run_session")) {
-    reply = "On it — generating that image for you.";
+  } else if (actions.some((a) => a.type === "generate_image" || a.type === "run_session" || a.type === "generate_video")) {
+    reply =
+      flow === "iterate"
+        ? "Updating from the last draft and generating."
+        : "On it — generating that image for you.";
   } else if (actions.some((a) => a.type === "search_civitai")) {
-    reply = "I’ll search Civitai for matching assets.";
+    reply = "I’ll search Civitai for matching assets while we finish the draft.";
   } else if (
     actions.some((a) =>
       ["worker_status", "list_checkpoints", "get_base_model", "set_base_model"].includes(a.type),
@@ -1641,9 +1832,11 @@ function planChatActions(message, body) {
         type: a.type,
         args: a.args || {},
       })),
+      flow,
+      draft,
     };
   }
-  return { reply, actions };
+  return { reply, actions, flow, draft };
 }
 
 async function executeMockChatAction(action, body) {
@@ -2642,6 +2835,12 @@ export async function mockApi(path, opts = {}) {
         .filter((a) => a.type === "search_civitai" && Array.isArray(a.result?.loras))
         .flatMap((a) => a.result.loras);
       const query = loras.length ? subjectQuery(message) : "";
+      const draft = markMockGenerated(
+        applyMockDraft(body?.session?.draft, message, "generate"),
+        message,
+        art.artifactId,
+      );
+      draft.modality = route.modality;
       return {
         reply: noteSubjectLookup(
           `Generating ${route.modality} (mock).`,
@@ -2656,6 +2855,8 @@ export async function mockApi(path, opts = {}) {
         civitaiQuery: query || null,
         artifacts: [art],
         automationMode: mode,
+        flow: "generate",
+        draft,
         route,
         resolvedModels: { video: art.model },
       };
@@ -2663,6 +2864,8 @@ export async function mockApi(path, opts = {}) {
     const plannedChat = planChatActions(message, body);
     let plannedReply = plannedChat.reply;
     let planned = plannedChat.actions;
+    let flow = plannedChat.flow || "interview";
+    let draft = applyMockDraft(plannedChat.draft || body?.session?.draft, message, flow);
     if (initial) {
       planned = [...lookups, ...planned.filter((a) => a.type !== "search_civitai")];
     }
@@ -2743,6 +2946,16 @@ export async function mockApi(path, opts = {}) {
     const pins = Array.isArray(body.loras) ? body.loras : [];
     if (initial) reply = noteSubjectLookup(reply, route.modality, loras, pins, activeBase);
 
+    if (artifacts.length) {
+      draft = markMockGenerated(
+        draft,
+        artifacts[0]?.prompt || draft.prompt || message,
+        artifacts[0]?.artifactId,
+      );
+    } else if (flow === "interview") {
+      draft.status = "interviewing";
+    }
+
     return {
       reply,
       actions: actionResults,
@@ -2753,6 +2966,8 @@ export async function mockApi(path, opts = {}) {
       civitaiQuery: civitaiQuery || null,
       artifacts,
       automationMode: mode,
+      flow,
+      draft,
       route,
     };
   }

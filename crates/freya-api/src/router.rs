@@ -519,7 +519,7 @@ fn trim_punct(lower: &str) -> &str {
 }
 
 /// Comma-tag soup or an explicit `<lora:>` prompt. A character name is not this.
-fn looks_like_tag_prompt(lower: &str) -> bool {
+pub fn looks_like_tag_prompt(lower: &str) -> bool {
     if lower.contains("<lora:") || lower.contains("<lyco:") || lower.contains("(lora:") {
         return true;
     }
