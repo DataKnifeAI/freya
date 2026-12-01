@@ -1798,10 +1798,17 @@ function planChatActions(message, body) {
       flow === "iterate" ||
       wantsGenerateAnyway(message)
     ) {
-      const prompt =
-        flow === "iterate" && draft.prompt
-          ? `${draft.prompt.replace(/\.$/, "")}; ${message}`
-          : message;
+      const prior = String(draft.prompt || "").trim();
+      const interviewing =
+        draft.status === "interviewing" || (draft.interview?.pending || []).length > 0;
+      let prompt = message;
+      if (flow === "iterate" && prior) {
+        prompt = `${prior.replace(/\.$/, "")}; ${message}`;
+      } else if (prior && interviewing && message.split(/\s+/).filter(Boolean).length <= 24) {
+        prompt = `${prior.replace(/\.$/, "")}, ${message}`;
+      } else if (prior && wantsGenerateAnyway(message)) {
+        prompt = prior;
+      }
       if (mediaAsk === "gif" || mediaAsk === "video") {
         actions.push({
           type: "generate_video",
