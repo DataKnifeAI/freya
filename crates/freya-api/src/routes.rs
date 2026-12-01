@@ -4301,13 +4301,11 @@ async fn chat_run(
     );
 
     // Session generate draft (interview / direct / iterate).
-    let session_draft_value = req
-        .session
-        .as_ref()
-        .and_then(|s| s.get("draft"));
+    let session_draft_value = req.session.as_ref().and_then(|s| s.get("draft"));
     let mut draft = crate::draft::GenerateDraft::from_value(session_draft_value);
     let mut flow = crate::draft::classify(&req.message, &draft);
     let mut converse_draft_patch: Option<Value> = None;
+    let mut draft_applied = false;
 
     // When heuristics force a media fast-path, treat as generate (or iterate on reuse).
     let heuristic_generate = !req.confirm
@@ -4334,6 +4332,7 @@ async fn chat_run(
             crate::draft::Flow::Generate
         };
     }
+    let heuristic_flow = flow;
 
     let (mut reply, planned) = if req.confirm && !req.actions.is_empty() {
         (
@@ -4363,11 +4362,17 @@ async fn chat_run(
         };
         draft.modality = modality.to_string();
         draft = crate::draft::apply_message(&draft, &req.message, flow);
+        draft_applied = true;
         if let Some(e) = crate::draft::enhance_for_ready_message(&req.message) {
             draft.enhance = Some(e.into());
         }
+        let prompt = if draft.prompt.trim().is_empty() {
+            req.message.clone()
+        } else {
+            draft.prompt.clone()
+        };
         let mut args = json!({
-            "prompt": req.message,
+            "prompt": prompt,
             "modality": modality,
         });
         stamp_gen_args(&mut args, &req.message);
@@ -4400,6 +4405,7 @@ async fn chat_run(
             && (heuristic_generate || flow == crate::draft::Flow::Generate)))
     {
         draft = crate::draft::apply_message(&draft, &req.message, flow);
+        draft_applied = true;
         if let Some(e) = crate::draft::enhance_for_ready_message(&req.message) {
             draft.enhance = Some(e.into());
         }
@@ -4428,17 +4434,12 @@ async fn chat_run(
             let (action_type, mut args) =
                 crate::draft::draft_to_generate_args(&draft, &req.message);
             stamp_gen_args(&mut args, &req.message);
-            (
-                reply,
-                vec![PlannedAction {
-                    action_type,
-                    args,
-                }],
-            )
+            (reply, vec![PlannedAction { action_type, args }])
         }
     } else if !req.confirm && crate::genmeta::wants_reuse(&req.message) {
         flow = crate::draft::Flow::Iterate;
         draft = crate::draft::apply_message(&draft, &req.message, flow);
+        draft_applied = true;
         let reply = if mode == "plan" {
             "Ready to generate again with the same settings — press Generate to run it.".to_string()
         } else {
@@ -4446,15 +4447,10 @@ async fn chat_run(
         };
         let (action_type, mut args) = crate::draft::draft_to_generate_args(&draft, &req.message);
         stamp_gen_args(&mut args, &req.message);
-        (
-            reply,
-            vec![PlannedAction {
-                action_type,
-                args,
-            }],
-        )
+        (reply, vec![PlannedAction { action_type, args }])
     } else if !req.confirm && crate::genmeta::settings_command_only(&req.message) {
         draft = crate::draft::apply_message(&draft, &req.message, flow);
+        draft_applied = true;
         let mut args = json!({});
         stamp_gen_args(&mut args, &req.message);
         (
@@ -4532,12 +4528,24 @@ async fn chat_run(
         };
         if let Some(f) = parsed.flow {
             // Heuristic interview/guidance wins over a noisy model that emits generate.
+            // Heuristic generate / ready scene must not be vetoed by model `interview`.
             if flow == crate::draft::Flow::Interview
                 && f == crate::draft::Flow::Generate
                 && !crate::draft::wants_generate_anyway(&req.message)
                 && !crate::draft::ready_syntax(&req.message)
+                && !crate::draft::looks_like_scene_brief(&req.message)
             {
                 // keep interview
+            } else if matches!(
+                heuristic_flow,
+                crate::draft::Flow::Generate | crate::draft::Flow::Iterate
+            ) && f == crate::draft::Flow::Interview
+                && (heuristic_generate
+                    || crate::draft::ready_syntax(&req.message)
+                    || crate::draft::looks_like_scene_brief(&req.message)
+                    || crate::draft::wants_generate_anyway(&req.message))
+            {
+                // keep heuristic generate/iterate
             } else {
                 flow = f;
             }
@@ -4549,7 +4557,16 @@ async fn chat_run(
     if let Some(patch) = converse_draft_patch.as_ref() {
         draft = crate::draft::merge_patch(&draft, patch);
     }
-    draft = crate::draft::apply_message(&draft, &req.message, flow);
+    // Fast-paths already applied once; skip a second pass that would double-append deltas.
+    if !draft_applied {
+        draft = crate::draft::apply_message(&draft, &req.message, flow);
+    }
+
+    // Bare "ok"/"yes" after an image must not re-render unless draft is explicitly ready.
+    let bare_ack_after_image = crate::draft::is_ready_confirm(&req.message)
+        && draft.has_last_artifact()
+        && !draft.is_ready_status()
+        && !crate::draft::wants_generate_anyway(&req.message);
 
     // Obvious guidance never renders. Interview flow drops generate_* unless override.
     let mut planned: Vec<PlannedAction> = if req.confirm {
@@ -4558,10 +4575,17 @@ async fn chat_run(
         planned
             .into_iter()
             .filter(|a| {
-                if matches!(a.action_type.as_str(), "generate_video") {
-                    flow != crate::draft::Flow::Interview
-                        || crate::draft::wants_generate_anyway(&req.message)
-                } else if matches!(a.action_type.as_str(), "generate_image" | "run_session") {
+                if matches!(
+                    a.action_type.as_str(),
+                    "generate_image" | "generate_video" | "run_session"
+                ) {
+                    if bare_ack_after_image {
+                        return false;
+                    }
+                    if matches!(a.action_type.as_str(), "generate_video") {
+                        return flow != crate::draft::Flow::Interview
+                            || crate::draft::wants_generate_anyway(&req.message);
+                    }
                     if crate::router::message_is_chat_not_media(&req.message)
                         && !crate::draft::wants_generate_anyway(&req.message)
                     {
@@ -4580,44 +4604,46 @@ async fn chat_run(
             .collect()
     };
 
-    // Interview with a ready draft + empty pending: promote to generate when the
-    // model (or user) finished the questionnaire this turn.
+    // Interview finished (ready draft) + generate-anyway / confirm → generate.
     if !req.confirm
         && flow == crate::draft::Flow::Interview
-        && draft.has_scene()
-        && draft.interview.pending.is_empty()
-        && crate::draft::wants_generate_anyway(&req.message)
+        && draft.is_ready_status()
+        && (crate::draft::wants_generate_anyway(&req.message)
+            || crate::draft::is_ready_confirm(&req.message))
     {
         flow = crate::draft::Flow::Generate;
         draft.status = "ready".into();
         let (action_type, mut args) = crate::draft::draft_to_generate_args(&draft, &req.message);
         stamp_gen_args(&mut args, &req.message);
-        planned.push(PlannedAction {
-            action_type,
-            args,
-        });
+        planned.push(PlannedAction { action_type, args });
     }
 
-    // Iterate: if converse produced no generate but we classified iterate, emit one.
+    // If converse produced no generate but we classified generate/iterate with a
+    // real scene (not a bare post-image ack), emit one.
     if !req.confirm
-        && matches!(flow, crate::draft::Flow::Iterate | crate::draft::Flow::Generate)
-        && !planned
-            .iter()
-            .any(|a| matches!(a.action_type.as_str(), "generate_image" | "generate_video" | "run_session"))
+        && matches!(
+            flow,
+            crate::draft::Flow::Iterate | crate::draft::Flow::Generate
+        )
+        && !bare_ack_after_image
+        && !planned.iter().any(|a| {
+            matches!(
+                a.action_type.as_str(),
+                "generate_image" | "generate_video" | "run_session"
+            )
+        })
         && (draft.has_scene()
             || crate::draft::ready_syntax(&req.message)
             || crate::draft::looks_like_scene_brief(&req.message)
             || crate::genmeta::wants_reuse(&req.message)
-            || crate::draft::wants_generate_anyway(&req.message))
+            || crate::draft::wants_generate_anyway(&req.message)
+            || (draft.is_ready_status() && crate::draft::is_ready_confirm(&req.message)))
         && !crate::router::message_is_chat_not_media(&req.message)
     {
         draft.status = "ready".into();
         let (action_type, mut args) = crate::draft::draft_to_generate_args(&draft, &req.message);
         stamp_gen_args(&mut args, &req.message);
-        planned.push(PlannedAction {
-            action_type,
-            args,
-        });
+        planned.push(PlannedAction { action_type, args });
         if reply.trim().is_empty() || reply.contains("Happy to talk") {
             reply = if flow == crate::draft::Flow::Iterate {
                 "Updating from the last draft and generating.".into()
@@ -4833,7 +4859,10 @@ async fn chat_run(
             if name.is_empty() {
                 continue;
             }
-            if let Some(existing) = merged.iter_mut().find(|l| l.name.eq_ignore_ascii_case(name)) {
+            if let Some(existing) = merged
+                .iter_mut()
+                .find(|l| l.name.eq_ignore_ascii_case(name))
+            {
                 existing.name = name.to_string();
                 existing.path = pin.path.clone();
                 existing.scale = pin.scale as f64;
@@ -4885,6 +4914,8 @@ async fn chat_run(
                 }
             });
         draft = crate::draft::mark_generated(&draft, &prompt_used, first_artifact_id);
+    } else if draft.status == "ready" || draft.is_ready_status() {
+        draft.status = "ready".into();
     } else if flow == crate::draft::Flow::Interview {
         draft.status = "interviewing".into();
     } else if draft.has_scene() && draft.interview.pending.is_empty() {

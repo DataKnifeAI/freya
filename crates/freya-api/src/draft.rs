@@ -151,7 +151,8 @@ impl GenerateDraft {
 
     pub fn has_scene(&self) -> bool {
         let p = self.prompt.trim();
-        !p.is_empty() && (looks_like_scene_brief(p) || ready_syntax(p) || p.split_whitespace().count() >= 8)
+        !p.is_empty()
+            && (looks_like_scene_brief(p) || ready_syntax(p) || p.split_whitespace().count() >= 8)
     }
 
     pub fn has_prior_generate(&self) -> bool {
@@ -160,12 +161,21 @@ impl GenerateDraft {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .is_some()
-            || (self.has_scene()
-                && matches!(self.status.as_str(), "ready" | "generating" | "idle"))
+            || (self.has_scene() && matches!(self.status.as_str(), "ready" | "generating" | "idle"))
     }
 
+    /// Explicit ready from interview / assemble — not post-generate `idle`.
     pub fn is_ready_status(&self) -> bool {
-        self.status == "ready" || (self.status != "interviewing" && self.has_scene() && self.interview.pending.is_empty())
+        self.status == "ready" && self.interview.pending.is_empty()
+    }
+
+    /// Prior image exists; a bare ack must not re-render.
+    pub fn has_last_artifact(&self) -> bool {
+        self.last_artifact_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some()
     }
 }
 
@@ -292,17 +302,19 @@ fn is_short_subject(message: &str) -> bool {
         return false;
     }
     let words = t.split_whitespace().count();
-    words <= 6 && !router::direct_media_ask(t).is_render()
+    words <= 6 && matches!(router::direct_media_ask(t), DirectMedia::None)
 }
 
-trait DirectMediaExt {
-    fn is_render(self) -> bool;
+fn media_ask_is_render(ask: DirectMedia) -> bool {
+    !matches!(ask, DirectMedia::None)
 }
 
-impl DirectMediaExt for DirectMedia {
-    fn is_render(self) -> bool {
-        !matches!(self, DirectMedia::None)
-    }
+/// Ack / confirm words that should only fire when draft.status is explicitly `ready`.
+pub fn is_ready_confirm(message: &str) -> bool {
+    matches!(
+        message.trim().to_ascii_lowercase().as_str(),
+        "go" | "yes" | "y" | "ok" | "okay" | "do it" | "generate" | "run it" | "confirm"
+    )
 }
 
 pub fn looks_like_delta(message: &str) -> bool {
@@ -359,19 +371,18 @@ pub fn classify(message: &str, draft: &GenerateDraft) -> Flow {
     if wants_generate_anyway(msg) {
         return Flow::Generate;
     }
-    if draft.is_ready_status()
-        && matches!(
-            msg.to_ascii_lowercase().as_str(),
-            "go" | "yes" | "y" | "ok" | "okay" | "do it" | "generate" | "run it" | "confirm"
-        )
-    {
-        return Flow::Generate;
+    // Bare ack only generates when the draft is explicitly ready (interview finished).
+    // Post-generate `idle` + lastArtifact must not re-render on "ok" / "yes".
+    if is_ready_confirm(msg) {
+        return if draft.is_ready_status() {
+            Flow::Generate
+        } else if draft.has_last_artifact() {
+            Flow::Iterate
+        } else {
+            Flow::Interview
+        };
     }
     if router::message_is_chat_not_media(msg) {
-        // Advice stays interview/chat unless they already have a draft scene and answer a Q.
-        if draft.has_scene() && draft.status == "interviewing" {
-            return Flow::Interview;
-        }
         return Flow::Interview;
     }
     if (draft.has_prior_generate() || draft.has_scene()) && looks_like_delta(msg) {
@@ -390,11 +401,15 @@ pub fn classify(message: &str, draft: &GenerateDraft) -> Flow {
     if ready_syntax(msg) || looks_like_scene_brief(msg) {
         return Flow::Generate;
     }
-    if is_short_subject(msg) || draft.status == "interviewing" {
+    // New short subject after a finished image starts a fresh interview.
+    if is_short_subject(msg) {
+        return Flow::Interview;
+    }
+    if draft.status == "interviewing" {
         return Flow::Interview;
     }
     // Ambiguous mid-length: prefer interview so we build a draft rather than surprise-generate.
-    if draft.has_prior_generate() {
+    if draft.has_prior_generate() && looks_like_delta(msg) {
         Flow::Iterate
     } else {
         Flow::Interview
@@ -532,6 +547,7 @@ pub fn merge_patch(base: &GenerateDraft, patch: &Value) -> GenerateDraft {
 }
 
 /// Apply message heuristics into the draft (prompt / enhance / meta / modality).
+/// Idempotent for deltas: will not append the same message twice.
 pub fn apply_message(draft: &GenerateDraft, message: &str, flow: Flow) -> GenerateDraft {
     let mut out = draft.clone();
     let msg = message.trim();
@@ -539,17 +555,22 @@ pub fn apply_message(draft: &GenerateDraft, message: &str, flow: Flow) -> Genera
         return out;
     }
     let lower = msg.to_ascii_lowercase();
+    let ask = router::direct_media_ask(msg);
 
-    match router::direct_media_ask(msg) {
+    match ask {
         DirectMedia::Gif => out.modality = "gif".into(),
         DirectMedia::Video => out.modality = "video".into(),
         DirectMedia::Series => out.modality = "series".into(),
-        DirectMedia::Picture => {
-            if out.modality.is_empty() || out.modality == "picture" {
+        DirectMedia::Picture => out.modality = "picture".into(),
+        DirectMedia::None => {
+            // Still generate / interview / iterate without motion wording → still image.
+            if matches!(flow, Flow::Generate | Flow::Interview | Flow::Iterate)
+                && matches!(out.modality.as_str(), "gif" | "video" | "series")
+                && !looks_like_delta(msg)
+            {
                 out.modality = "picture".into();
             }
         }
-        DirectMedia::None => {}
     }
 
     if router::looks_like_tag_prompt(&lower) || lower.starts_with("prompt:") {
@@ -561,55 +582,81 @@ pub fn apply_message(draft: &GenerateDraft, message: &str, flow: Flow) -> Genera
 
     match flow {
         Flow::Interview => {
-            out.status = "interviewing".into();
-            // Accumulate subject fragments into prompt notes without forcing generate.
-            if out.prompt.trim().is_empty() {
+            // Fresh subject after a finished image: replace, don't append onto last prompt.
+            let fresh_after_image = draft.has_last_artifact()
+                && draft.status != "interviewing"
+                && draft.status != "ready"
+                && is_short_subject(msg);
+            if fresh_after_image || out.prompt.trim().is_empty() {
                 out.prompt = msg.to_string();
+                out.interview.pending = default_pending_topics(msg);
+                out.interview.answered.clear();
             } else if !out.prompt.eq_ignore_ascii_case(msg)
                 && !looks_like_delta(msg)
+                && !prompt_already_contains(&out.prompt, msg)
                 && msg.split_whitespace().count() >= 2
+                && msg.split_whitespace().count() <= 24
+                && !router::message_is_chat_not_media(msg)
             {
-                // Fold a short answer into the prompt when interviewing.
-                if msg.split_whitespace().count() <= 24 && !router::message_is_chat_not_media(msg) {
-                    out.prompt = format!("{}, {}", out.prompt.trim_end_matches('.'), msg);
-                }
+                out.prompt = format!("{}, {}", out.prompt.trim_end_matches('.'), msg);
             }
             if out.interview.pending.is_empty() && !out.has_scene() {
                 out.interview.pending = default_pending_topics(msg);
             }
+            // Keep ready when scene is complete; otherwise stay interviewing.
             if out.has_scene() && out.interview.pending.is_empty() {
                 out.status = "ready".into();
+            } else {
+                out.status = "interviewing".into();
             }
         }
         Flow::Generate => {
-            if !genmeta::reuse_command_only(msg) && !wants_generate_anyway(msg) {
+            if !genmeta::reuse_command_only(msg)
+                && !wants_generate_anyway(msg)
+                && !is_ready_confirm(msg)
+            {
                 let incoming = strip_prompt_label(msg);
+                let interviewing = draft.status == "interviewing" || draft.status == "ready";
                 if out.prompt.trim().is_empty() {
                     out.prompt = incoming;
-                } else if looks_like_scene_brief(msg) || ready_syntax(msg) {
-                    // Full new scene replaces; short answers merge into the interviewing draft.
-                    if draft.status == "interviewing" && incoming.split_whitespace().count() <= 24 {
-                        out.prompt =
-                            format!("{}, {}", out.prompt.trim_end_matches('.'), incoming);
-                    } else {
-                        out.prompt = incoming;
+                } else if interviewing {
+                    // Preserve interview / draftPatch assembly; merge short answers.
+                    if !prompt_already_contains(&out.prompt, &incoming)
+                        && incoming.split_whitespace().count() <= 24
+                        && !out.prompt.eq_ignore_ascii_case(&incoming)
+                    {
+                        out.prompt = format!("{}, {}", out.prompt.trim_end_matches('.'), incoming);
                     }
-                } else if router::direct_media_ask(msg).is_render() {
+                    // else keep assembled prompt (draftPatch or prior interview)
+                } else if looks_like_scene_brief(msg)
+                    || ready_syntax(msg)
+                    || media_ask_is_render(ask)
+                {
+                    // Fresh full scene / render ask replaces prior finished draft.
                     out.prompt = incoming;
-                } else if incoming.split_whitespace().count() <= 24 {
+                } else if !prompt_already_contains(&out.prompt, &incoming)
+                    && incoming.split_whitespace().count() <= 24
+                {
                     out.prompt = format!("{}, {}", out.prompt.trim_end_matches('.'), incoming);
                 }
+            }
+            if !matches!(out.modality.as_str(), "gif" | "video" | "series") {
+                out.modality = "picture".into();
+            }
+            if media_ask_is_render(ask) && matches!(ask, DirectMedia::Picture) {
+                out.modality = "picture".into();
             }
             out.status = "ready".into();
             out.interview.pending.clear();
         }
         Flow::Iterate => {
-            if looks_like_delta(msg) && !genmeta::settings_command_only(msg) && !genmeta::reuse_command_only(msg)
+            if looks_like_delta(msg)
+                && !genmeta::settings_command_only(msg)
+                && !genmeta::reuse_command_only(msg)
             {
                 if out.prompt.trim().is_empty() {
                     out.prompt = msg.to_string();
-                } else if !genmeta::wants_reuse(msg) {
-                    // Keep base prompt; append delta as a natural-language tweak.
+                } else if !genmeta::wants_reuse(msg) && !prompt_already_contains(&out.prompt, msg) {
                     let base = out.prompt.trim_end_matches('.').to_string();
                     out.prompt = format!("{base}; {msg}");
                 }
@@ -620,6 +667,15 @@ pub fn apply_message(draft: &GenerateDraft, message: &str, flow: Flow) -> Genera
         }
     }
     out
+}
+
+fn prompt_already_contains(prompt: &str, fragment: &str) -> bool {
+    let p = prompt.to_ascii_lowercase();
+    let f = fragment.trim().to_ascii_lowercase();
+    if f.is_empty() {
+        return true;
+    }
+    p.contains(&f) || p.ends_with(&format!("; {f}")) || p.ends_with(&format!(", {f}"))
 }
 
 fn default_pending_topics(message: &str) -> Vec<String> {
@@ -677,7 +733,11 @@ fn apply_gen_patch(meta: &mut DraftMeta, patch: &GenPatch) {
 }
 
 /// Snapshot draft after a successful generate.
-pub fn mark_generated(draft: &GenerateDraft, prompt: &str, artifact_id: Option<&str>) -> GenerateDraft {
+pub fn mark_generated(
+    draft: &GenerateDraft,
+    prompt: &str,
+    artifact_id: Option<&str>,
+) -> GenerateDraft {
     let mut out = draft.clone();
     if !prompt.trim().is_empty() {
         out.prompt = prompt.trim().to_string();
@@ -853,6 +913,64 @@ mod tests {
         d.status = "idle".into();
         assert_eq!(classify("make it night", &d), Flow::Iterate);
         assert_eq!(classify("same settings", &d), Flow::Iterate);
+    }
+
+    #[test]
+    fn ok_after_generate_does_not_retrigger() {
+        let mut d = GenerateDraft::default();
+        d.prompt = "a pixel slime in a forest".into();
+        d.last_artifact_id = Some("abc".into());
+        d.status = "idle".into();
+        assert!(!d.is_ready_status());
+        assert_ne!(classify("ok", &d), Flow::Generate);
+        assert_ne!(classify("yes", &d), Flow::Generate);
+    }
+
+    #[test]
+    fn ready_confirm_generates_when_explicitly_ready() {
+        let mut d = GenerateDraft::default();
+        d.prompt = "a pixel slime in a forest clearing, bright lighting".into();
+        d.status = "ready".into();
+        assert!(d.is_ready_status());
+        assert_eq!(classify("go", &d), Flow::Generate);
+    }
+
+    #[test]
+    fn iterate_delta_not_appended_twice() {
+        let mut d = GenerateDraft::default();
+        d.prompt = "a pixel slime".into();
+        d.last_artifact_id = Some("abc".into());
+        d.status = "idle".into();
+        let once = apply_message(&d, "make it night", Flow::Iterate);
+        assert_eq!(once.prompt.matches("make it night").count(), 1);
+        let twice = apply_message(&once, "make it night", Flow::Iterate);
+        assert_eq!(twice.prompt.matches("make it night").count(), 1);
+    }
+
+    #[test]
+    fn still_after_gif_resets_modality() {
+        let mut d = GenerateDraft::default();
+        d.modality = "gif".into();
+        d.prompt = "a cat waving".into();
+        d.status = "idle".into();
+        let next = apply_message(
+            &d,
+            "draw me a winged warrior by a canyon waterfall",
+            Flow::Generate,
+        );
+        assert_eq!(next.modality, "picture");
+    }
+
+    #[test]
+    fn new_subject_after_image_starts_fresh() {
+        let mut d = GenerateDraft::default();
+        d.prompt = "a pixel slime in a forest".into();
+        d.last_artifact_id = Some("abc".into());
+        d.status = "idle".into();
+        let next = apply_message(&d, "Frankie Foster", Flow::Interview);
+        assert_eq!(next.prompt, "Frankie Foster");
+        assert_eq!(next.status, "interviewing");
+        assert!(!next.interview.pending.is_empty());
     }
 
     #[test]
