@@ -535,9 +535,9 @@ pub fn merge_patch(base: &GenerateDraft, patch: &Value) -> GenerateDraft {
     }
     if let Some(s) = patch.get("prompt").and_then(|v| v.as_str()) {
         let t = s.trim();
-        // Models sometimes paste pin/install instructions into draftPatch.prompt.
-        // Keep the assembled scene when the patch is clearly a tool turn.
-        if !t.is_empty() && !(looks_like_asset_tool_intent(t) && out.has_scene()) {
+        // Models sometimes paste pin/install instructions into draftPatch.prompt —
+        // never treat those as a scene, even on an empty draft.
+        if !t.is_empty() && !looks_like_asset_tool_intent(t) {
             out.prompt = t.to_string();
         }
     }
@@ -1067,6 +1067,15 @@ mod tests {
             &serde_json::json!({ "prompt": pin, "status": "interviewing" }),
         );
         assert_eq!(patched.prompt, d.prompt);
+        // Empty draft: pin prose must not become the scene either.
+        let empty = GenerateDraft::default();
+        let patched_empty = merge_patch(
+            &empty,
+            &serde_json::json!({ "prompt": pin, "status": "interviewing" }),
+        );
+        assert!(patched_empty.prompt.trim().is_empty());
+        let applied_empty = apply_message(&empty, pin, Flow::Interview);
+        assert!(applied_empty.prompt.trim().is_empty());
     }
 
     #[test]

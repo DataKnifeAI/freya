@@ -874,6 +874,40 @@ fn stamp_gen_args(args: &mut Value, message: &str) {
     }
 }
 
+/// Parse LoRA pin scale from chat text ("weight 0.7", "at weight 0.7", "at 0.7").
+fn parse_pin_scale_from_message(m: &str) -> Option<f64> {
+    let words: Vec<&str> = m.split_whitespace().collect();
+    let parse_num = |s: &str| -> Option<f64> {
+        s.trim_matches(|c: char| !c.is_ascii_digit() && c != '.')
+            .parse::<f64>()
+            .ok()
+            .filter(|v| (0.0..=2.0).contains(v))
+    };
+    for (i, w) in words.iter().enumerate() {
+        if matches!(*w, "weight" | "scale") {
+            if let Some(scale) = words.get(i + 1).and_then(|s| parse_num(s)) {
+                return Some(scale);
+            }
+        }
+    }
+    // Bare "at 0.7" — skip "at weight" / "at scale" (handled above).
+    for (i, w) in words.iter().enumerate() {
+        if *w != "at" {
+            continue;
+        }
+        let Some(next) = words.get(i + 1) else {
+            continue;
+        };
+        if matches!(*next, "weight" | "scale") {
+            continue;
+        }
+        if let Some(scale) = parse_num(next) {
+            return Some(scale);
+        }
+    }
+    None
+}
+
 fn wants_image_intent(message: &str) -> bool {
     crate::router::infer_modality(message)
         .modality
@@ -1024,20 +1058,9 @@ fn infer_chat_plan(message: &str) -> (String, Vec<PlannedAction>) {
         if !path.is_empty() {
             args["path"] = json!(path);
         }
-        // Optional scale: "weight 0.7" / "scale 0.8"
-        if let Some(scale) = m
-            .split_whitespace()
-            .skip_while(|w| !matches!(*w, "weight" | "scale" | "at"))
-            .nth(1)
-            .and_then(|s| {
-                s.trim_matches(|c: char| !c.is_ascii_digit() && c != '.')
-                    .parse::<f64>()
-                    .ok()
-            })
-        {
-            if (0.0..=2.0).contains(&scale) {
-                args["scale"] = json!(scale);
-            }
+        // Optional scale: "weight 0.7" / "scale 0.8" / "at weight 0.7" / "at 0.7"
+        if let Some(scale) = parse_pin_scale_from_message(&m) {
+            args["scale"] = json!(scale);
         }
         actions.push(PlannedAction {
             action_type: if unpin {
@@ -4379,7 +4402,9 @@ async fn chat_run(
     let mut draft_applied = false;
 
     // When heuristics force a media fast-path, treat as generate (or iterate on reuse).
+    // Pin / install / unpin tool turns must stay on the converse path (not generate).
     let heuristic_generate = !req.confirm
+        && !crate::draft::looks_like_asset_tool_intent(&req.message)
         && (route.modality.is_motion()
             || matches!(
                 media_ask,
@@ -4686,13 +4711,14 @@ async fn chat_run(
     }
 
     // If converse produced no generate but we classified generate/iterate with a
-    // real scene (not a bare post-image ack), emit one.
+    // real scene (not a bare post-image ack or pin/install tool turn), emit one.
     if !req.confirm
         && matches!(
             flow,
             crate::draft::Flow::Iterate | crate::draft::Flow::Generate
         )
         && !bare_ack_after_image
+        && !crate::draft::looks_like_asset_tool_intent(&req.message)
         && !planned.iter().any(|a| {
             matches!(
                 a.action_type.as_str(),
@@ -5239,7 +5265,17 @@ async fn enrich_pin_card_from_installed(state: &AppState, mut card: Value) -> Va
                 .unwrap_or("")
                 .trim_end_matches(".safetensors")
                 .to_ascii_lowercase();
-            if a_file == file_hint || a_name.contains(&file_hint) || file_hint.contains(&a_file) {
+            // Exact stem match first. Substring matches require a long enough
+            // needle so short stems like "xl" / "v1" / "" cannot win.
+            if a_file == file_hint {
+                return true;
+            }
+            if file_hint.len() >= 8
+                && (a_name.contains(&file_hint) || a_file.contains(&file_hint))
+            {
+                return true;
+            }
+            if a_file.len() >= 8 && file_hint.contains(&a_file) {
                 return true;
             }
         }
@@ -8400,6 +8436,47 @@ mod route_footer_tests {
     use super::*;
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
+
+    #[test]
+    fn pin_scale_parses_at_weight_phrasing() {
+        assert_eq!(
+            parse_pin_scale_from_message("pin the lora at weight 0.7"),
+            Some(0.7)
+        );
+        assert_eq!(
+            parse_pin_scale_from_message("pin foo scale 0.8 for this session"),
+            Some(0.8)
+        );
+        assert_eq!(
+            parse_pin_scale_from_message("pin the installed lora at 0.65"),
+            Some(0.65)
+        );
+        assert_eq!(
+            parse_pin_scale_from_message("pin the lora without a number"),
+            None
+        );
+    }
+
+    #[test]
+    fn infer_chat_plan_emits_pin_not_generate() {
+        let msg = "Pin the installed Illustrious LoRA pixel_character_sprite_illustrious.safetensors for this session at weight 0.7";
+        let (_reply, actions) = infer_chat_plan(msg);
+        assert!(
+            actions.iter().any(|a| a.action_type == "pin_lora"),
+            "expected pin_lora, got {actions:?}"
+        );
+        assert!(
+            !actions.iter().any(|a| {
+                matches!(
+                    a.action_type.as_str(),
+                    "generate_image" | "generate_video" | "run_session"
+                )
+            }),
+            "pin turn must not plan generate, got {actions:?}"
+        );
+        let pin = actions.iter().find(|a| a.action_type == "pin_lora").unwrap();
+        assert_eq!(pin.args.get("scale").and_then(|v| v.as_f64()), Some(0.7));
+    }
 
     #[test]
     fn civitai_missing_error_is_structured_404() {
