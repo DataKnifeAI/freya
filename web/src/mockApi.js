@@ -1601,6 +1601,14 @@ function looksLikeSceneBrief(message) {
   const t = String(message || "").trim();
   if (!t || messageIsChatNotMedia(t)) return false;
   const lower = t.toLowerCase();
+  if (
+    lower.startsWith("help me ") ||
+    lower.startsWith("help us ") ||
+    lower.startsWith("i want help") ||
+    lower.startsWith("can you help")
+  ) {
+    return false;
+  }
   const words = lower.split(/\s+/).filter(Boolean).length;
   if (words < 8) return false;
   const cues = [
@@ -1639,8 +1647,17 @@ function looksLikeDelta(message) {
 
 function classifyMockFlow(message, draft) {
   const msg = String(message || "").trim();
+  const lower = msg.toLowerCase();
   if (wantsGenerateAnyway(msg)) return "generate";
   if (messageIsChatNotMedia(msg)) return "interview";
+  if (
+    lower.startsWith("help me ") ||
+    lower.startsWith("help us ") ||
+    lower.includes("what should i") ||
+    lower.includes("what should we")
+  ) {
+    return "interview";
+  }
   if ((draft?.lastArtifactId || (draft?.prompt || "").trim()) && looksLikeDelta(msg)) {
     return "iterate";
   }
@@ -1672,7 +1689,15 @@ function applyMockDraft(draft, message, flow) {
   if (flow === "iterate" && looksLikeDelta(msg) && next.prompt.trim()) {
     next.prompt = `${next.prompt.replace(/\.$/, "")}; ${msg}`;
   } else if (!/^(go|yes|ok|okay|generate|just generate|generate anyway)$/i.test(msg)) {
-    next.prompt = msg;
+    if (
+      next.prompt.trim() &&
+      (next.status === "interviewing" || (next.interview.pending || []).length) &&
+      msg.split(/\s+/).filter(Boolean).length <= 24
+    ) {
+      next.prompt = `${next.prompt.replace(/\.$/, "")}, ${msg}`;
+    } else {
+      next.prompt = msg;
+    }
   }
   next.status = "ready";
   next.interview.pending = [];

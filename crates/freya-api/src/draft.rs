@@ -231,6 +231,14 @@ pub fn looks_like_scene_brief(message: &str) -> bool {
         return false;
     }
     let lower = t.to_ascii_lowercase();
+    // "help me make a …" is still incomplete intent, not a renderable brief.
+    if lower.starts_with("help me ")
+        || lower.starts_with("help us ")
+        || lower.starts_with("i want help")
+        || lower.starts_with("can you help")
+    {
+        return false;
+    }
     if router::looks_like_tag_prompt(&lower) {
         return true;
     }
@@ -368,6 +376,16 @@ pub fn classify(message: &str, draft: &GenerateDraft) -> Flow {
     }
     if (draft.has_prior_generate() || draft.has_scene()) && looks_like_delta(msg) {
         return Flow::Iterate;
+    }
+    // Incomplete “help me make …” / subject-only stays in interview even when
+    // visual nouns like "pixel" appear.
+    let lower = msg.to_ascii_lowercase();
+    if lower.starts_with("help me ")
+        || lower.starts_with("help us ")
+        || lower.contains("what should i")
+        || lower.contains("what should we")
+    {
+        return Flow::Interview;
     }
     if ready_syntax(msg) || looks_like_scene_brief(msg) {
         return Flow::Generate;
@@ -565,14 +583,21 @@ pub fn apply_message(draft: &GenerateDraft, message: &str, flow: Flow) -> Genera
         }
         Flow::Generate => {
             if !genmeta::reuse_command_only(msg) && !wants_generate_anyway(msg) {
-                // Prefer the new scene as the prompt unless it's a bare "generate".
-                if looks_like_scene_brief(msg)
-                    || ready_syntax(msg)
-                    || router::direct_media_ask(msg).is_render()
-                {
-                    out.prompt = strip_prompt_label(msg);
-                } else if out.prompt.trim().is_empty() {
-                    out.prompt = strip_prompt_label(msg);
+                let incoming = strip_prompt_label(msg);
+                if out.prompt.trim().is_empty() {
+                    out.prompt = incoming;
+                } else if looks_like_scene_brief(msg) || ready_syntax(msg) {
+                    // Full new scene replaces; short answers merge into the interviewing draft.
+                    if draft.status == "interviewing" && incoming.split_whitespace().count() <= 24 {
+                        out.prompt =
+                            format!("{}, {}", out.prompt.trim_end_matches('.'), incoming);
+                    } else {
+                        out.prompt = incoming;
+                    }
+                } else if router::direct_media_ask(msg).is_render() {
+                    out.prompt = incoming;
+                } else if incoming.split_whitespace().count() <= 24 {
+                    out.prompt = format!("{}, {}", out.prompt.trim_end_matches('.'), incoming);
                 }
             }
             out.status = "ready".into();
@@ -763,6 +788,24 @@ mod tests {
         let d = GenerateDraft::default();
         assert_eq!(classify("pixel hero", &d), Flow::Interview);
         assert_eq!(classify("Frankie Foster", &d), Flow::Interview);
+        assert_eq!(
+            classify("help me make a pixel game asset slime character", &d),
+            Flow::Interview
+        );
+    }
+
+    #[test]
+    fn interview_answer_merges_into_prompt() {
+        let mut d = GenerateDraft::default();
+        d.status = "interviewing".into();
+        d.prompt = "pixel slime".into();
+        let next = apply_message(
+            &d,
+            "forest clearing, cute front-view game sprite, bright colors",
+            Flow::Generate,
+        );
+        assert!(next.prompt.to_ascii_lowercase().contains("pixel slime"));
+        assert!(next.prompt.to_ascii_lowercase().contains("forest clearing"));
     }
 
     #[test]
