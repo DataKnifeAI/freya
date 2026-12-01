@@ -6088,6 +6088,10 @@ export default function App() {
       ) {
         const pins = a.result.pinnedLoras.filter(isPinnableAsset);
         setSession((prev) => ({ ...prev, pinnedLoras: pins }));
+        // Keep studio prefs in sync so the next generate's pinnedPayload sees the pin.
+        if (a.type === "pin_lora" || a.type === "unpin_lora") {
+          void persistStudio({ pinnedLoras: pins });
+        }
       }
       if (a.type === "set_generate_backend" && (a.result?.backend === "local" || a.result?.backend === "cloud")) {
         setGenerateBackend(a.result.backend);
