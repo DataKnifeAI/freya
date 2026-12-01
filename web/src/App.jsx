@@ -6335,7 +6335,8 @@ export default function App() {
       } catch {
         /* gallery refresh is best-effort after a successful turn */
       }
-      return true;
+      // Confirm callers must not clear pendingPlan / toast on a different session.
+      return activeIdRef.current === sessionId && !ac.signal.aborted;
     } catch (e) {
       if (ac.signal.aborted || isAbortError(e)) {
         if (activeIdRef.current === sessionId) {
@@ -6351,10 +6352,13 @@ export default function App() {
       if (activeIdRef.current === sessionId) setError(e.message);
       return false;
     } finally {
-      if (chatAbortRef.current === ac) chatAbortRef.current = null;
-      setChatStatus("");
-      // Always release composer busy for this turn (session switch aborts first).
-      setBusy(false);
+      // Only the owning turn clears UI. If session switch aborted us and a newer
+      // turn already owns chatAbortRef, leave its busy/Stop state alone.
+      if (chatAbortRef.current === ac) {
+        chatAbortRef.current = null;
+        setChatStatus("");
+        setBusy(false);
+      }
     }
   };
 
