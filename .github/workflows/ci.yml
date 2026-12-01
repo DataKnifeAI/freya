@@ -30,8 +30,9 @@ jobs:
 
       - name: Install kube-score
         run: |
-          VERSION=$(curl -s https://api.github.com/repos/zegl/kube-score/releases/latest | grep tag_name | cut -d '"' -f 4 | tr -d 'v')
-          curl -L "https://github.com/zegl/kube-score/releases/download/v${VERSION}/kube-score_${VERSION}_linux_amd64.tar.gz" -o kube-score.tar.gz
+          # Pin a known release; GitHub API "latest" can return an empty/rate-limited body.
+          VERSION="${KUBE_SCORE_VERSION:-1.19.0}"
+          curl -fsSL "https://github.com/zegl/kube-score/releases/download/v${VERSION}/kube-score_${VERSION}_linux_amd64.tar.gz" -o kube-score.tar.gz
           tar -xzf kube-score.tar.gz
           sudo mv kube-score /usr/local/bin/
           kube-score version

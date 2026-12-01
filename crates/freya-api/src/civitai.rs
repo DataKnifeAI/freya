@@ -546,16 +546,18 @@ impl CivitaiClient {
         let http = self.http.clone();
         let api_key = self.api_key.clone();
         let url_owned = url.clone();
+        let timeout = std::time::Duration::from_secs(8);
+        let deadline = std::time::Instant::now() + timeout;
         let v = self
             .gate
-            .get_json(&url, true, || {
+            .get_json(&url, true, deadline, || {
                 let http = http.clone();
                 let api_key = api_key.clone();
                 let url_owned = url_owned.clone();
                 async move {
                     let resp = http
                         .get(&url_owned)
-                        .timeout(std::time::Duration::from_secs(8))
+                        .timeout(timeout)
                         .header("Authorization", format!("Bearer {api_key}"))
                         .send()
                         .await
@@ -827,8 +829,9 @@ impl CivitaiClient {
         let http = self.http.clone();
         let api_key = self.api_key.clone();
         let url_owned = url.to_string();
+        let deadline = std::time::Instant::now() + timeout;
         self.gate
-            .get_json(url, true, || {
+            .get_json(url, true, deadline, || {
                 let http = http.clone();
                 let api_key = api_key.clone();
                 let url_owned = url_owned.clone();
@@ -862,8 +865,9 @@ impl CivitaiClient {
     ) -> Result<Value> {
         let http = self.http.clone();
         let url_owned = url.to_string();
+        let deadline = std::time::Instant::now() + timeout;
         self.gate
-            .get_json(url, false, || {
+            .get_json(url, false, deadline, || {
                 let http = http.clone();
                 let url_owned = url_owned.clone();
                 async move {

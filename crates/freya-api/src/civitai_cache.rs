@@ -8,9 +8,9 @@
 use anyhow::{anyhow, Result};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, Mutex, Semaphore};
+use tokio::sync::{broadcast, Semaphore};
 use tracing::{debug, warn};
 
 /// Max simultaneous outbound Civitai API requests from this process.
@@ -106,6 +106,10 @@ fn cache_key(url: &str, authed: bool) -> String {
     }
 }
 
+fn remaining(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+
 #[derive(Clone)]
 struct CacheEntry {
     value: Value,
@@ -137,9 +141,54 @@ struct GateInner {
     consecutive_rl: u32,
 }
 
+/// Clears the in-flight slot if the leader future is cancelled mid-fetch.
+struct InflightLeader {
+    inner: Arc<Mutex<GateInner>>,
+    key: String,
+    tx: broadcast::Sender<Result<Value, String>>,
+    finished: bool,
+}
+
+impl InflightLeader {
+    fn finish(mut self, outcome: Result<FetchOutcome>, class: CacheClass) -> Result<Value> {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.inflight.remove(&self.key);
+        let result = match outcome {
+            Ok(FetchOutcome::Fresh(v)) => {
+                insert_cache(&mut guard, &self.key, v.clone(), class);
+                let _ = self.tx.send(Ok(v.clone()));
+                Ok(v)
+            }
+            Ok(FetchOutcome::Stale(v)) => {
+                let _ = self.tx.send(Ok(v.clone()));
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = self.tx.send(Err(e.to_string()));
+                Err(e)
+            }
+        };
+        self.finished = true;
+        result
+    }
+}
+
+impl Drop for InflightLeader {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.inflight.remove(&self.key);
+        }
+        let _ = self.tx.send(Err("civitai request cancelled".into()));
+    }
+}
+
 /// Shared gate used by [`crate::civitai::CivitaiClient`].
 pub struct CivitaiGate {
-    inner: Mutex<GateInner>,
+    /// Sync mutex so [`InflightLeader`]'s `Drop` can clear the map without awaiting.
+    inner: Arc<Mutex<GateInner>>,
     sem: Semaphore,
 }
 
@@ -152,22 +201,30 @@ impl Default for CivitaiGate {
 impl CivitaiGate {
     pub fn new() -> Self {
         Self {
-            inner: Mutex::new(GateInner {
+            inner: Arc::new(Mutex::new(GateInner {
                 cache: HashMap::new(),
                 inflight: HashMap::new(),
                 tokens: BURST,
                 last_refill: Instant::now(),
                 backoff_until: None,
                 consecutive_rl: 0,
-            }),
+            })),
             sem: Semaphore::new(MAX_CONCURRENCY),
         }
     }
 
     /// Fetch JSON through cache / dedupe / rate limit.
     ///
+    /// `deadline` bounds gate waits (backoff / token bucket / semaphore) so callers
+    /// that pass an 8s/20s/30s HTTP timeout still fail fast when the gate is busy.
     /// `do_fetch` performs the actual HTTP GET and returns `(status, body text)`.
-    pub async fn get_json<F, Fut>(&self, url: &str, authed: bool, do_fetch: F) -> Result<Value>
+    pub async fn get_json<F, Fut>(
+        &self,
+        url: &str,
+        authed: bool,
+        deadline: Instant,
+        do_fetch: F,
+    ) -> Result<Value>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<(reqwest::StatusCode, String)>>,
@@ -175,41 +232,34 @@ impl CivitaiGate {
         let key = cache_key(url, authed);
         let class = classify_url(url);
 
-        // Fast path: fresh cache.
-        {
-            let guard = self.inner.lock().await;
+        // Fast path: fresh cache / join in-flight (no await while holding the mutex).
+        let early_join = {
+            let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(entry) = guard.cache.get(&key) {
                 if entry.is_fresh() {
                     debug!(%url, authed, "civitai cache hit (fresh)");
                     return Ok(entry.value.clone());
                 }
             }
-            // Join in-flight identical request.
-            if let Some(tx) = guard.inflight.get(&key) {
-                let mut rx = tx.subscribe();
-                drop(guard);
-                debug!(%url, authed, "civitai cache join in-flight");
-                match rx.recv().await {
-                    Ok(Ok(v)) => return Ok(v),
-                    Ok(Err(e)) => return Err(anyhow!(e)),
-                    Err(_) => {
-                        // Sender dropped without a value — fall through to a new attempt.
-                    }
-                }
-            }
+            guard.inflight.get(&key).map(|tx| tx.subscribe())
+        };
+        if let Some(mut rx) = early_join {
+            debug!(%url, authed, "civitai cache join in-flight");
+            return self
+                .await_inflight(url, &key, class, deadline, do_fetch, &mut rx)
+                .await;
         }
 
         // Claim the in-flight slot (or join if we lost the race).
         let (tx, joined_rx) = {
-            let mut guard = self.inner.lock().await;
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(entry) = guard.cache.get(&key) {
                 if entry.is_fresh() {
                     return Ok(entry.value.clone());
                 }
             }
             if let Some(existing) = guard.inflight.get(&key) {
-                let rx = existing.subscribe();
-                (None, Some(rx))
+                (None, Some(existing.subscribe()))
             } else {
                 let (tx, _rx) = broadcast::channel(1);
                 guard.inflight.insert(key.clone(), tx.clone());
@@ -219,50 +269,96 @@ impl CivitaiGate {
 
         if let Some(mut rx) = joined_rx {
             debug!(%url, authed, "civitai cache join in-flight (race)");
-            match rx.recv().await {
-                Ok(Ok(v)) => return Ok(v),
-                Ok(Err(e)) => return Err(anyhow!(e)),
-                Err(_) => {
-                    // Fall through — try to become leader.
-                    let mut guard = self.inner.lock().await;
-                    if let Some(entry) = guard.cache.get(&key) {
-                        if entry.is_fresh() {
-                            return Ok(entry.value.clone());
-                        }
-                    }
-                    if guard.inflight.contains_key(&key) {
-                        // Another leader already claimed; subscribe again.
-                        if let Some(existing) = guard.inflight.get(&key) {
-                            let mut rx2 = existing.subscribe();
-                            drop(guard);
-                            return match rx2.recv().await {
-                                Ok(Ok(v)) => Ok(v),
-                                Ok(Err(e)) => Err(anyhow!(e)),
-                                Err(_) => Err(anyhow!("civitai in-flight dropped")),
-                            };
-                        }
-                    }
-                    let (tx2, _) = broadcast::channel(1);
-                    guard.inflight.insert(key.clone(), tx2.clone());
-                    drop(guard);
-                    return self
-                        .leader_fetch(&key, url, authed, class, tx2, do_fetch)
-                        .await;
-                }
-            }
+            return self
+                .await_inflight(url, &key, class, deadline, do_fetch, &mut rx)
+                .await;
         }
 
         let tx = tx.expect("leader must own broadcast sender");
-        self.leader_fetch(&key, url, authed, class, tx, do_fetch)
+        self.leader_fetch(&key, url, class, deadline, tx, do_fetch)
             .await
+    }
+
+    async fn await_inflight<F, Fut>(
+        &self,
+        url: &str,
+        key: &str,
+        class: CacheClass,
+        deadline: Instant,
+        do_fetch: F,
+        rx: &mut broadcast::Receiver<Result<Value, String>>,
+    ) -> Result<Value>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(reqwest::StatusCode, String)>>,
+    {
+        let wait = remaining(deadline);
+        if wait.is_zero() {
+            return self.deadline_exhausted(key, url);
+        }
+        match tokio::time::timeout(wait, rx.recv()).await {
+            Ok(Ok(Ok(v))) => Ok(v),
+            Ok(Ok(Err(e))) => Err(anyhow!(e)),
+            Ok(Err(_)) | Err(_) => {
+                // Sender dropped / timed out — try to become leader or fail.
+                // Resolve next step without holding the mutex across await.
+                enum Next {
+                    Value(Value),
+                    Join(broadcast::Receiver<Result<Value, String>>),
+                    Lead(broadcast::Sender<Result<Value, String>>),
+                    Deadline,
+                }
+                let next = {
+                    let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(entry) = guard.cache.get(key) {
+                        if entry.is_fresh() || entry.is_usable_stale() {
+                            Next::Value(entry.value.clone())
+                        } else if remaining(deadline).is_zero() {
+                            Next::Deadline
+                        } else if let Some(existing) = guard.inflight.get(key) {
+                            Next::Join(existing.subscribe())
+                        } else {
+                            let (tx2, _) = broadcast::channel(1);
+                            guard.inflight.insert(key.to_string(), tx2.clone());
+                            Next::Lead(tx2)
+                        }
+                    } else if remaining(deadline).is_zero() {
+                        Next::Deadline
+                    } else if let Some(existing) = guard.inflight.get(key) {
+                        Next::Join(existing.subscribe())
+                    } else {
+                        let (tx2, _) = broadcast::channel(1);
+                        guard.inflight.insert(key.to_string(), tx2.clone());
+                        Next::Lead(tx2)
+                    }
+                };
+                match next {
+                    Next::Value(v) => Ok(v),
+                    Next::Deadline => self.deadline_exhausted(key, url),
+                    Next::Join(mut rx2) => {
+                        let wait = remaining(deadline);
+                        match tokio::time::timeout(wait, rx2.recv()).await {
+                            Ok(Ok(Ok(v))) => Ok(v),
+                            Ok(Ok(Err(e))) => Err(anyhow!(e)),
+                            Ok(Err(_)) => Err(anyhow!("civitai in-flight dropped")),
+                            Err(_) => self.deadline_exhausted(key, url),
+                        }
+                    }
+                    Next::Lead(tx2) => {
+                        self.leader_fetch(key, url, class, deadline, tx2, do_fetch)
+                            .await
+                    }
+                }
+            }
+        }
     }
 
     async fn leader_fetch<F, Fut>(
         &self,
         key: &str,
         url: &str,
-        _authed: bool,
         class: CacheClass,
+        deadline: Instant,
         tx: broadcast::Sender<Result<Value, String>>,
         do_fetch: F,
     ) -> Result<Value>
@@ -270,30 +366,16 @@ impl CivitaiGate {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<(reqwest::StatusCode, String)>>,
     {
-        let outcome = self.rate_limited_fetch(key, url, class, do_fetch).await;
-
-        // Publish to waiters + clear inflight. Only fresh upstream responses refresh TTL.
-        {
-            let mut guard = self.inner.lock().await;
-            guard.inflight.remove(key);
-            match &outcome {
-                Ok(FetchOutcome::Fresh(v)) => {
-                    self.insert_cache(&mut guard, key, v.clone(), class);
-                    let _ = tx.send(Ok(v.clone()));
-                }
-                Ok(FetchOutcome::Stale(v)) => {
-                    let _ = tx.send(Ok(v.clone()));
-                }
-                Err(e) => {
-                    let _ = tx.send(Err(e.to_string()));
-                }
-            }
-        }
-
-        match outcome {
-            Ok(FetchOutcome::Fresh(v) | FetchOutcome::Stale(v)) => Ok(v),
-            Err(e) => Err(e),
-        }
+        let leader = InflightLeader {
+            inner: self.inner.clone(),
+            key: key.to_string(),
+            tx,
+            finished: false,
+        };
+        let outcome = self
+            .rate_limited_fetch(key, url, class, deadline, do_fetch)
+            .await;
+        leader.finish(outcome, class)
     }
 
     async fn rate_limited_fetch<F, Fut>(
@@ -301,6 +383,7 @@ impl CivitaiGate {
         key: &str,
         url: &str,
         class: CacheClass,
+        deadline: Instant,
         do_fetch: F,
     ) -> Result<FetchOutcome>
     where
@@ -310,15 +393,14 @@ impl CivitaiGate {
         // Wait out global backoff (serve stale while waiting when possible).
         loop {
             let wait = {
-                let guard = self.inner.lock().await;
+                let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                 guard
                     .backoff_until
                     .map(|until| until.saturating_duration_since(Instant::now()))
                     .filter(|d| !d.is_zero())
             };
             if let Some(wait) = wait {
-                // Prefer stale cache over blocking the caller during a ban window.
-                if let Some(stale) = self.stale_value(key).await {
+                if let Some(stale) = self.stale_value(key) {
                     warn!(
                         %url,
                         wait_ms = wait.as_millis(),
@@ -326,8 +408,20 @@ impl CivitaiGate {
                     );
                     return Ok(FetchOutcome::Stale(stale));
                 }
-                debug!(%url, wait_ms = wait.as_millis(), "civitai backoff sleep");
-                tokio::time::sleep(wait.min(Duration::from_secs(5))).await;
+                let budget = remaining(deadline);
+                if budget.is_zero() {
+                    return Err(anyhow!(
+                        "civitai rate-limit backoff exceeds request deadline"
+                    ));
+                }
+                let sleep_for = wait.min(budget).min(Duration::from_secs(5));
+                debug!(%url, wait_ms = sleep_for.as_millis(), "civitai backoff sleep");
+                tokio::time::sleep(sleep_for).await;
+                if remaining(deadline).is_zero() && wait > sleep_for {
+                    return Err(anyhow!(
+                        "civitai rate-limit backoff exceeds request deadline"
+                    ));
+                }
                 continue;
             }
             break;
@@ -336,7 +430,7 @@ impl CivitaiGate {
         // Token bucket (serialize refill accounting).
         loop {
             let sleep_for = {
-                let mut guard = self.inner.lock().await;
+                let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                 Self::refill_tokens(&mut guard);
                 if guard.tokens >= 1.0 {
                     guard.tokens -= 1.0;
@@ -349,49 +443,57 @@ impl CivitaiGate {
             match sleep_for {
                 None => break,
                 Some(d) => {
-                    // While throttled, still prefer stale for detail/hash reads.
                     if matches!(class, CacheClass::Detail | CacheClass::Hash) {
-                        if let Some(stale) = self.stale_value(key).await {
-                            if !self.is_fresh(key).await {
+                        if let Some(stale) = self.stale_value(key) {
+                            if !self.is_fresh(key) {
                                 debug!(%url, "civitai throttle — serving stale detail");
                                 return Ok(FetchOutcome::Stale(stale));
                             }
                         }
                     }
-                    tokio::time::sleep(d.min(Duration::from_secs(2))).await;
+                    let budget = remaining(deadline);
+                    if budget.is_zero() {
+                        return Err(anyhow!("civitai rate limit exceeds request deadline"));
+                    }
+                    tokio::time::sleep(d.min(budget).min(Duration::from_secs(2))).await;
                 }
             }
         }
 
-        let _permit = self
-            .sem
-            .acquire()
+        let budget = remaining(deadline);
+        if budget.is_zero() {
+            return Err(anyhow!("civitai concurrency wait exceeds request deadline"));
+        }
+        let permit = tokio::time::timeout(budget, self.sem.acquire())
             .await
+            .map_err(|_| anyhow!("civitai concurrency wait exceeds request deadline"))?
             .map_err(|_| anyhow!("civitai concurrency closed"))?;
 
         let (status, text) = match do_fetch().await {
             Ok(pair) => pair,
             Err(err) => {
-                // Network error: serve stale when available.
-                if let Some(stale) = self.stale_value(key).await {
+                drop(permit);
+                if let Some(stale) = self.stale_value(key) {
                     warn!(%url, error = %err, "civitai fetch failed — serving stale cache");
                     return Ok(FetchOutcome::Stale(stale));
                 }
                 return Err(err);
             }
         };
+        drop(permit);
 
         if status.is_success() {
-            let mut guard = self.inner.lock().await;
-            guard.consecutive_rl = 0;
-            drop(guard);
+            {
+                let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                guard.consecutive_rl = 0;
+            }
             let v: Value = serde_json::from_str(&text).map_err(|e| anyhow!("civitai json: {e}"))?;
             return Ok(FetchOutcome::Fresh(v));
         }
 
         if is_rate_limited(status, &text) {
-            self.note_rate_limited().await;
-            if let Some(stale) = self.stale_value(key).await {
+            self.note_rate_limited();
+            if let Some(stale) = self.stale_value(key) {
                 warn!(
                     %url,
                     %status,
@@ -404,8 +506,7 @@ impl CivitaiGate {
             ));
         }
 
-        // Non-RL error: still prefer stale when the body is useless and we have one.
-        if let Some(stale) = self.stale_value(key).await {
+        if let Some(stale) = self.stale_value(key) {
             if status.as_u16() >= 500 {
                 warn!(%url, %status, "civitai upstream error — serving stale cache");
                 return Ok(FetchOutcome::Stale(stale));
@@ -415,8 +516,16 @@ impl CivitaiGate {
         Err(anyhow!("civitai {status}: {text}"))
     }
 
-    async fn stale_value(&self, key: &str) -> Option<Value> {
-        let guard = self.inner.lock().await;
+    fn deadline_exhausted(&self, key: &str, url: &str) -> Result<Value> {
+        if let Some(stale) = self.stale_value(key) {
+            warn!(%url, "civitai deadline exhausted — serving stale cache");
+            return Ok(stale);
+        }
+        Err(anyhow!("civitai request deadline exceeded"))
+    }
+
+    fn stale_value(&self, key: &str) -> Option<Value> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard
             .cache
             .get(key)
@@ -424,33 +533,9 @@ impl CivitaiGate {
             .map(|e| e.value.clone())
     }
 
-    async fn is_fresh(&self, key: &str) -> bool {
-        let guard = self.inner.lock().await;
+    fn is_fresh(&self, key: &str) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.cache.get(key).is_some_and(|e| e.is_fresh())
-    }
-
-    fn insert_cache(&self, guard: &mut GateInner, key: &str, value: Value, class: CacheClass) {
-        if guard.cache.len() >= MAX_CACHE_ENTRIES {
-            // Drop oldest ~12.5% by fetched_at.
-            let mut ages: Vec<(Instant, String)> = guard
-                .cache
-                .iter()
-                .map(|(k, v)| (v.fetched_at, k.clone()))
-                .collect();
-            ages.sort_by_key(|(t, _)| *t);
-            let drop_n = (MAX_CACHE_ENTRIES / 8).max(32);
-            for (_, k) in ages.into_iter().take(drop_n) {
-                guard.cache.remove(&k);
-            }
-        }
-        guard.cache.insert(
-            key.to_string(),
-            CacheEntry {
-                value,
-                fetched_at: Instant::now(),
-                class,
-            },
-        );
     }
 
     fn refill_tokens(guard: &mut GateInner) {
@@ -462,8 +547,8 @@ impl CivitaiGate {
         }
     }
 
-    async fn note_rate_limited(&self) {
-        let mut guard = self.inner.lock().await;
+    fn note_rate_limited(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.consecutive_rl = guard.consecutive_rl.saturating_add(1);
         let exp = guard.consecutive_rl.saturating_sub(1).min(6);
         let backoff = Duration::from_secs(1u64 << exp).min(MAX_BACKOFF);
@@ -478,9 +563,47 @@ impl CivitaiGate {
 
     /// Test helper: number of cached entries.
     #[cfg(test)]
-    pub async fn cache_len(&self) -> usize {
-        self.inner.lock().await.cache.len()
+    pub fn cache_len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cache
+            .len()
     }
+
+    /// Test helper: whether a key is currently marked in-flight.
+    #[cfg(test)]
+    pub fn inflight_contains(&self, url: &str, authed: bool) -> bool {
+        let key = cache_key(url, authed);
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .inflight
+            .contains_key(&key)
+    }
+}
+
+fn insert_cache(guard: &mut GateInner, key: &str, value: Value, class: CacheClass) {
+    if guard.cache.len() >= MAX_CACHE_ENTRIES {
+        let mut ages: Vec<(Instant, String)> = guard
+            .cache
+            .iter()
+            .map(|(k, v)| (v.fetched_at, k.clone()))
+            .collect();
+        ages.sort_by_key(|(t, _)| *t);
+        let drop_n = (MAX_CACHE_ENTRIES / 8).max(32);
+        for (_, k) in ages.into_iter().take(drop_n) {
+            guard.cache.remove(&k);
+        }
+    }
+    guard.cache.insert(
+        key.to_string(),
+        CacheEntry {
+            value,
+            fetched_at: Instant::now(),
+            class,
+        },
+    );
 }
 
 /// Upstream result: fresh responses refresh the cache TTL; stale fallbacks do not.
@@ -547,6 +670,7 @@ mod tests {
     async fn dedupes_inflight_and_caches() {
         let gate = CivitaiGate::new();
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let deadline = Instant::now() + Duration::from_secs(5);
 
         let mk = |hits: Arc<std::sync::atomic::AtomicUsize>| {
             let hits = hits.clone();
@@ -558,16 +682,18 @@ mod tests {
         };
 
         let url = "https://civitai.com/api/v1/models/1";
-        let a = gate.get_json(url, true, || mk(hits.clone()));
-        let b = gate.get_json(url, true, || mk(hits.clone()));
+        let a = gate.get_json(url, true, deadline, || mk(hits.clone()));
+        let b = gate.get_json(url, true, deadline, || mk(hits.clone()));
         let (ra, rb) = tokio::join!(a, b);
         assert!(ra.unwrap().get("ok").is_some());
         assert!(rb.unwrap().get("ok").is_some());
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(gate.cache_len().await, 1);
+        assert_eq!(gate.cache_len(), 1);
 
-        // Second wave hits fresh cache — no extra upstream.
-        let c = gate.get_json(url, true, || mk(hits.clone())).await.unwrap();
+        let c = gate
+            .get_json(url, true, deadline, || mk(hits.clone()))
+            .await
+            .unwrap();
         assert!(c.get("ok").is_some());
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
@@ -576,19 +702,18 @@ mod tests {
     async fn serves_stale_on_rate_limit() {
         let gate = CivitaiGate::new();
         let url = "https://civitai.com/api/v1/models/42";
+        let deadline = Instant::now() + Duration::from_secs(5);
 
-        // Seed cache.
         let v = gate
-            .get_json(url, false, || async {
+            .get_json(url, false, deadline, || async {
                 Ok((StatusCode::OK, r#"{"id":42}"#.to_string()))
             })
             .await
             .unwrap();
         assert_eq!(v["id"], 42);
 
-        // Force entry past fresh TTL but within stale by rewriting fetched_at.
         {
-            let mut guard = gate.inner.lock().await;
+            let mut guard = gate.inner.lock().unwrap();
             let entry = guard
                 .cache
                 .get_mut("pub:https://civitai.com/api/v1/models/42")
@@ -597,7 +722,7 @@ mod tests {
         }
 
         let v2 = gate
-            .get_json(url, false, || async {
+            .get_json(url, false, deadline, || async {
                 Ok((
                     StatusCode::TOO_MANY_REQUESTS,
                     "error code: 1015".to_string(),
@@ -606,5 +731,72 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(v2["id"], 42);
+    }
+
+    #[tokio::test]
+    async fn cancelled_leader_clears_inflight() {
+        let gate = Arc::new(CivitaiGate::new());
+        let url = "https://civitai.com/api/v1/models/99";
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let gate2 = gate.clone();
+        let leader = tokio::spawn(async move {
+            gate2
+                .get_json(url, true, deadline, || async {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    Ok((StatusCode::OK, r#"{"id":99}"#.to_string()))
+                })
+                .await
+        });
+
+        // Wait until the leader has claimed the in-flight slot.
+        for _ in 0..50 {
+            if gate.inflight_contains(url, true) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(gate.inflight_contains(url, true));
+
+        leader.abort();
+        let _ = leader.await;
+        // Drop cleanup should have cleared the wedge.
+        assert!(!gate.inflight_contains(url, true));
+
+        // A later request can become leader again.
+        let v = gate
+            .get_json(
+                url,
+                true,
+                Instant::now() + Duration::from_secs(5),
+                || async { Ok((StatusCode::OK, r#"{"id":99}"#.to_string())) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(v["id"], 99);
+    }
+
+    #[tokio::test]
+    async fn deadline_stops_backoff_wait() {
+        let gate = CivitaiGate::new();
+        {
+            let mut guard = gate.inner.lock().unwrap();
+            guard.backoff_until = Some(Instant::now() + Duration::from_secs(60));
+            guard.consecutive_rl = 3;
+        }
+        let err = gate
+            .get_json(
+                "https://civitai.com/api/v1/models/7",
+                false,
+                Instant::now() + Duration::from_millis(40),
+                || async { Ok((StatusCode::OK, r#"{"id":7}"#.to_string())) },
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("deadline") || msg.contains("backoff"),
+            "unexpected error: {msg}"
+        );
     }
 }
