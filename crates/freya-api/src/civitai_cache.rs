@@ -44,7 +44,8 @@ impl CacheClass {
             Self::Detail => Duration::from_secs(20 * 60),
             Self::Hash => Duration::from_secs(30 * 60),
             Self::Search => Duration::from_secs(3 * 60),
-            Self::Images => Duration::from_secs(5 * 60),
+            // Community gallery pages — longer fresh window so scroll/reopen avoids gate.
+            Self::Images => Duration::from_secs(15 * 60),
             Self::Other => Duration::from_secs(10 * 60),
         }
     }
@@ -54,7 +55,7 @@ impl CacheClass {
             Self::Detail => Duration::from_secs(2 * 60 * 60),
             Self::Hash => Duration::from_secs(6 * 60 * 60),
             Self::Search => Duration::from_secs(15 * 60),
-            Self::Images => Duration::from_secs(30 * 60),
+            Self::Images => Duration::from_secs(2 * 60 * 60),
             Self::Other => Duration::from_secs(60 * 60),
         }
     }
@@ -470,10 +471,17 @@ impl CivitaiGate {
             match sleep_for {
                 None => break,
                 Some(d) => {
-                    if matches!(class, CacheClass::Detail | CacheClass::Hash) {
+                    // Prefer stale for interactive list/detail classes while the bucket is dry.
+                    if matches!(
+                        class,
+                        CacheClass::Detail
+                            | CacheClass::Hash
+                            | CacheClass::Images
+                            | CacheClass::Search
+                    ) {
                         if let Some(stale) = self.stale_value(key) {
                             if !self.is_fresh(key) {
-                                debug!(%url, "civitai throttle — serving stale detail");
+                                debug!(%url, "civitai throttle — serving stale cache");
                                 return Ok(FetchOutcome::Stale(stale));
                             }
                         }
@@ -588,6 +596,23 @@ impl CivitaiGate {
         );
     }
 
+    /// True when background enrich (hash/version fills) should yield to interactive GETs.
+    ///
+    /// Community image pages can otherwise stampede the shared 1.5/s bucket via
+    /// `fill_resource_ids` and starve the listing request into a deadline error.
+    pub fn should_defer_background(&self) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if guard
+            .backoff_until
+            .is_some_and(|until| until > Instant::now())
+        {
+            return true;
+        }
+        Self::refill_tokens(&mut guard);
+        // Leave headroom so an interactive Images/Search GET can take a token.
+        guard.tokens < 1.5
+    }
+
     /// Test helper: number of cached entries.
     #[cfg(test)]
     pub fn cache_len(&self) -> usize {
@@ -607,6 +632,14 @@ impl CivitaiGate {
             .unwrap_or_else(|p| p.into_inner())
             .inflight
             .contains_key(&key)
+    }
+
+    /// Test helper: set available tokens (after refill accounting reset).
+    #[cfg(test)]
+    pub fn set_tokens_for_test(&self, tokens: f64) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.tokens = tokens;
+        guard.last_refill = Instant::now();
     }
 }
 
@@ -884,5 +917,52 @@ mod tests {
             msg.contains("deadline") || msg.contains("backoff"),
             "unexpected error: {msg}"
         );
+    }
+
+    #[test]
+    fn defers_background_when_tokens_low_or_backoff() {
+        let gate = CivitaiGate::new();
+        assert!(!gate.should_defer_background());
+        gate.set_tokens_for_test(0.5);
+        assert!(gate.should_defer_background());
+        gate.set_tokens_for_test(BURST);
+        assert!(!gate.should_defer_background());
+        {
+            let mut guard = gate.inner.lock().unwrap();
+            guard.backoff_until = Some(Instant::now() + Duration::from_secs(30));
+        }
+        assert!(gate.should_defer_background());
+    }
+
+    #[tokio::test]
+    async fn images_throttle_serves_stale() {
+        let gate = CivitaiGate::new();
+        let url = "https://civitai.com/api/v1/images?modelId=1&limit=20";
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let v = gate
+            .get_json(url, false, deadline, || async {
+                Ok((StatusCode::OK, r#"{"items":[{"id":1}]}"#.to_string()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(v["items"][0]["id"], 1);
+        {
+            let mut guard = gate.inner.lock().unwrap();
+            let entry = guard.cache.get_mut(&format!("pub:{url}")).unwrap();
+            entry.fetched_at = Instant::now() - Duration::from_secs(20 * 60);
+            guard.tokens = 0.0;
+            guard.last_refill = Instant::now();
+        }
+        // Dry bucket + stale Images entry → serve stale instead of deadline error.
+        let v2 = gate
+            .get_json(
+                url,
+                false,
+                Instant::now() + Duration::from_millis(50),
+                || async { Ok((StatusCode::OK, r#"{"items":[{"id":99}]}"#.to_string())) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(v2["items"][0]["id"], 1);
     }
 }
