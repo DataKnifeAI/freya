@@ -1079,6 +1079,20 @@ function ensureSelectedOption(list, id) {
   return [...list, { id, label: id, short: shortFromName(id, id) }];
 }
 
+const emptyDraft = () => ({
+  status: "idle",
+  modality: "picture",
+  prompt: "",
+  enhance: null,
+  meta: {},
+  loras: [],
+  baseModel: null,
+  styleRef: null,
+  backend: "auto",
+  lastArtifactId: null,
+  interview: { answered: [], pending: [], notes: null },
+});
+
 const emptySession = () => ({
   goal: "",
   subject: "",
@@ -1087,7 +1101,35 @@ const emptySession = () => ({
   turns: [],
   messages: [],
   sessionNote: "",
+  draft: emptyDraft(),
 });
+
+function normalizeDraft(raw) {
+  const base = emptyDraft();
+  if (!raw || typeof raw !== "object") return base;
+  const interview =
+    raw.interview && typeof raw.interview === "object"
+      ? {
+          answered: Array.isArray(raw.interview.answered) ? raw.interview.answered : [],
+          pending: Array.isArray(raw.interview.pending) ? raw.interview.pending : [],
+          notes: raw.interview.notes || null,
+        }
+      : base.interview;
+  return {
+    ...base,
+    status: typeof raw.status === "string" && raw.status ? raw.status : base.status,
+    modality: typeof raw.modality === "string" && raw.modality ? raw.modality : base.modality,
+    prompt: typeof raw.prompt === "string" ? raw.prompt : "",
+    enhance: raw.enhance || null,
+    meta: raw.meta && typeof raw.meta === "object" ? raw.meta : {},
+    loras: Array.isArray(raw.loras) ? raw.loras : [],
+    baseModel: raw.baseModel || null,
+    styleRef: raw.styleRef || null,
+    backend: typeof raw.backend === "string" && raw.backend ? raw.backend : "auto",
+    lastArtifactId: raw.lastArtifactId || null,
+    interview,
+  };
+}
 
 const BLANK_GEN_META = {
   sampler: "",
@@ -1142,6 +1184,7 @@ function normalizeSession(raw) {
     turns,
     messages,
     sessionNote: raw.sessionNote || "",
+    draft: normalizeDraft(raw.draft),
   };
 }
 
@@ -6139,12 +6182,18 @@ export default function App() {
       genBackend: genBackend || routeContext?.backend || null,
     });
 
+    const nextDraft =
+      data.draft && typeof data.draft === "object"
+        ? normalizeDraft(data.draft)
+        : null;
+
     if (artifactIds.length) {
       setSession((prev) =>
         withSessionSubjectSummary(
           {
             ...prev,
             goal: prev.goal || userText,
+            draft: nextDraft || prev.draft || emptyDraft(),
             turns: [
               { prompt: userText, at, artifactIds },
               ...(prev.turns || []),
@@ -6154,7 +6203,15 @@ export default function App() {
         ),
       );
     } else {
-      setSession((prev) => withSessionSubjectSummary(prev, userText));
+      setSession((prev) =>
+        withSessionSubjectSummary(
+          {
+            ...prev,
+            draft: nextDraft || prev.draft || emptyDraft(),
+          },
+          userText,
+        ),
+      );
     }
 
     if (
@@ -6183,6 +6240,7 @@ export default function App() {
         goal: session.goal || message,
         pinnedLoras: session.pinnedLoras,
         recentPrompts: (session.turns || []).slice(0, 5).map((t) => t.prompt),
+        draft: session.draft || emptyDraft(),
       },
       loras: pinnedPayload(),
       toolContext: priorToolContext(session),
@@ -9672,6 +9730,53 @@ export default function App() {
               <p className="t-live-status" role="status">
                 {chatStatus}
               </p>
+            )}
+
+            {(session.draft?.status === "interviewing" ||
+              session.draft?.status === "ready" ||
+              session.draft?.prompt ||
+              session.draft?.lastArtifactId) && (
+              <aside className="generate-draft" aria-label="Generate draft">
+                <div className="generate-draft-head">
+                  <span className="session-label">Draft</span>
+                  <span className={`generate-draft-status is-${session.draft?.status || "idle"}`}>
+                    {session.draft?.status === "interviewing"
+                      ? "Interviewing"
+                      : session.draft?.status === "ready"
+                        ? "Ready"
+                        : session.draft?.lastArtifactId
+                          ? "Last image"
+                          : "Idle"}
+                  </span>
+                  {session.draft?.lastArtifactId ? (
+                    <button
+                      type="button"
+                      className="ghost generate-draft-refine"
+                      disabled={busy || primaryLocked}
+                      title="Refine the last generated image using chat context"
+                      onClick={() => {
+                        const hint = "make it ";
+                        setPrompt((prev) => (prev.trim() ? prev : hint));
+                      }}
+                    >
+                      Refine last image
+                    </button>
+                  ) : null}
+                </div>
+                {session.draft?.prompt ? (
+                  <p className="generate-draft-prompt" title={session.draft.prompt}>
+                    {session.draft.prompt.length > 160
+                      ? `${session.draft.prompt.slice(0, 160)}…`
+                      : session.draft.prompt}
+                  </p>
+                ) : null}
+                {Array.isArray(session.draft?.interview?.pending) &&
+                session.draft.interview.pending.length > 0 ? (
+                  <p className="hint generate-draft-pending">
+                    Still open: {session.draft.interview.pending.join(", ")}
+                  </p>
+                ) : null}
+              </aside>
             )}
 
             {pendingPlan && (pendingPlan.status === "plan" || pendingPlan.actions?.length) && (

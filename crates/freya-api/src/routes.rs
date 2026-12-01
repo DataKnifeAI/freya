@@ -1161,7 +1161,14 @@ fn restore_refused_local_prompt(action: &mut PlannedAction, user_message: &str) 
     }
 }
 
-fn parse_chat_plan(text: &str, fallback_message: &str) -> (String, Vec<PlannedAction>) {
+struct ParsedChatPlan {
+    reply: String,
+    actions: Vec<PlannedAction>,
+    flow: Option<crate::draft::Flow>,
+    draft_patch: Option<serde_json::Value>,
+}
+
+fn parse_chat_plan(text: &str, fallback_message: &str) -> ParsedChatPlan {
     if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(strip_json_fence(text)) {
         let reply = parsed
             .get("reply")
@@ -1186,16 +1193,32 @@ fn parse_chat_plan(text: &str, fallback_message: &str) -> (String, Vec<PlannedAc
                 });
             }
         }
-        return (reply, actions);
+        let flow = parsed
+            .get("flow")
+            .and_then(|f| f.as_str())
+            .and_then(crate::draft::Flow::parse);
+        let draft_patch = parsed.get("draftPatch").cloned().filter(|v| v.is_object());
+        return ParsedChatPlan {
+            reply,
+            actions,
+            flow,
+            draft_patch,
+        };
     }
     // Model returned prose — keep it, infer tools from user intent.
     let (fallback_reply, inferred) = infer_chat_plan(fallback_message);
-    if inferred.is_empty() {
+    let (reply, actions) = if inferred.is_empty() {
         (text.trim().to_string(), vec![])
     } else if text.trim().is_empty() {
         (fallback_reply, inferred)
     } else {
         (text.trim().to_string(), inferred)
+    };
+    ParsedChatPlan {
+        reply,
+        actions,
+        flow: None,
+        draft_patch: None,
     }
 }
 
@@ -4277,6 +4300,42 @@ async fn chat_run(
         &auto_fallbacks,
     );
 
+    // Session generate draft (interview / direct / iterate).
+    let session_draft_value = req.session.as_ref().and_then(|s| s.get("draft"));
+    let mut draft = crate::draft::GenerateDraft::from_value(session_draft_value);
+    // Capture before apply_message — Iterate must not flip idle→ready and defeat this gate.
+    let bare_ack_after_image = crate::draft::bare_ack_suppresses_generate(&draft, &req.message);
+    let mut flow = crate::draft::classify(&req.message, &draft);
+    let mut converse_draft_patch: Option<Value> = None;
+    let mut draft_applied = false;
+
+    // When heuristics force a media fast-path, treat as generate (or iterate on reuse).
+    let heuristic_generate = !req.confirm
+        && (route.modality.is_motion()
+            || matches!(
+                media_ask,
+                crate::router::DirectMedia::Gif
+                    | crate::router::DirectMedia::Video
+                    | crate::router::DirectMedia::Picture
+                    | crate::router::DirectMedia::Series
+            )
+            || (route.modality.is_still_image()
+                && !crate::router::message_is_chat_not_media(&req.message)
+                && (crate::draft::ready_syntax(&req.message)
+                    || crate::draft::looks_like_scene_brief(&req.message)
+                    || media_ask != crate::router::DirectMedia::None))
+            || crate::genmeta::wants_reuse(&req.message)
+            || crate::draft::wants_generate_anyway(&req.message));
+
+    if heuristic_generate {
+        flow = if draft.has_prior_generate() && crate::draft::looks_like_delta(&req.message) {
+            crate::draft::Flow::Iterate
+        } else {
+            crate::draft::Flow::Generate
+        };
+    }
+    let heuristic_flow = flow;
+
     let (mut reply, planned) = if req.confirm && !req.actions.is_empty() {
         (
             "Running the confirmed actions.".to_string(),
@@ -4303,6 +4362,22 @@ async fn chat_run(
         } else {
             "video"
         };
+        draft.modality = modality.to_string();
+        draft = crate::draft::apply_message(&draft, &req.message, flow);
+        draft_applied = true;
+        if let Some(e) = crate::draft::enhance_for_ready_message(&req.message) {
+            draft.enhance = Some(e.into());
+        }
+        let prompt = if draft.prompt.trim().is_empty() {
+            req.message.clone()
+        } else {
+            draft.prompt.clone()
+        };
+        let mut args = json!({
+            "prompt": prompt,
+            "modality": modality,
+        });
+        stamp_gen_args(&mut args, &req.message);
         let reply = if mode == "plan" {
             format!("Ready to generate {modality} — press Generate to run it.")
         } else {
@@ -4316,11 +4391,6 @@ async fn chat_run(
                 })
             )
         };
-        let mut args = json!({
-            "prompt": req.message,
-            "modality": modality,
-        });
-        stamp_gen_args(&mut args, &req.message);
         (
             reply,
             vec![PlannedAction {
@@ -4333,15 +4403,22 @@ async fn chat_run(
             media_ask,
             crate::router::DirectMedia::Picture | crate::router::DirectMedia::Series
         ) || (route.modality.is_still_image()
-            && !crate::router::message_is_chat_not_media(&req.message)))
+            && !crate::router::message_is_chat_not_media(&req.message)
+            && (heuristic_generate || flow == crate::draft::Flow::Generate)))
     {
+        draft = crate::draft::apply_message(&draft, &req.message, flow);
+        draft_applied = true;
+        if let Some(e) = crate::draft::enhance_for_ready_message(&req.message) {
+            draft.enhance = Some(e.into());
+        }
         if matches!(media_ask, crate::router::DirectMedia::Series) {
+            draft.modality = "series".into();
             let reply = if mode == "plan" {
                 "Ready to generate a short series — press Generate to run it.".to_string()
             } else {
                 "On it — I’ll make a short series of images.".to_string()
             };
-            let mut args = json!({ "goal": req.message });
+            let mut args = json!({ "goal": draft.prompt.clone() });
             stamp_gen_args(&mut args, &req.message);
             (
                 reply,
@@ -4356,32 +4433,26 @@ async fn chat_run(
             } else {
                 "On it — I’ll make that image for you.".to_string()
             };
-            let mut args = json!({ "prompt": req.message, "batch": false });
+            let (action_type, mut args) =
+                crate::draft::draft_to_generate_args(&draft, &req.message);
             stamp_gen_args(&mut args, &req.message);
-            (
-                reply,
-                vec![PlannedAction {
-                    action_type: "generate_image".into(),
-                    args,
-                }],
-            )
+            (reply, vec![PlannedAction { action_type, args }])
         }
     } else if !req.confirm && crate::genmeta::wants_reuse(&req.message) {
+        flow = crate::draft::Flow::Iterate;
+        draft = crate::draft::apply_message(&draft, &req.message, flow);
+        draft_applied = true;
         let reply = if mode == "plan" {
             "Ready to generate again with the same settings — press Generate to run it.".to_string()
         } else {
             "Using the same settings as the last image.".to_string()
         };
-        let mut args = json!({ "prompt": req.message, "batch": false });
+        let (action_type, mut args) = crate::draft::draft_to_generate_args(&draft, &req.message);
         stamp_gen_args(&mut args, &req.message);
-        (
-            reply,
-            vec![PlannedAction {
-                action_type: "generate_image".into(),
-                args,
-            }],
-        )
+        (reply, vec![PlannedAction { action_type, args }])
     } else if !req.confirm && crate::genmeta::settings_command_only(&req.message) {
+        draft = crate::draft::apply_message(&draft, &req.message, flow);
+        draft_applied = true;
         let mut args = json!({});
         stamp_gen_args(&mut args, &req.message);
         (
@@ -4411,11 +4482,17 @@ async fn chat_run(
             );
         }
         user_blob = format!(
-            "{}\n\n--- freya route ---\nmodality={} reason={}\nautomationMode={}",
+            "{}\n\n--- freya route ---\nmodality={} reason={}\nautomationMode={}\nflowHint={}",
             user_blob,
             route.modality.as_str(),
             route.reason,
-            mode
+            mode,
+            flow.as_str()
+        );
+        user_blob = format!(
+            "{}\n\n--- generate draft ---\n{}",
+            user_blob,
+            serde_json::to_string_pretty(&draft.to_value()).unwrap_or_default()
         );
         if !req.loras.is_empty() {
             let pinned = req
@@ -4436,33 +4513,142 @@ async fn chat_run(
             user_blob = format!("{user_blob}\n\n--- pinned loras ---\n{pinned}");
         }
         let or = state.openrouter.read().await;
-        match or
+        let parsed = match or
             .chat(&system, &user_blob, resolved_agent.as_deref())
             .await
         {
             Ok(text) => parse_chat_plan(&text, &req.message),
-            Err(_) => infer_chat_plan(&req.message),
+            Err(_) => {
+                let (reply, actions) = infer_chat_plan(&req.message);
+                ParsedChatPlan {
+                    reply,
+                    actions,
+                    flow: Some(flow),
+                    draft_patch: None,
+                }
+            }
+        };
+        if let Some(f) = parsed.flow {
+            // Heuristic interview/guidance wins over a noisy model that emits generate.
+            // Heuristic generate / ready scene must not be vetoed by model `interview`.
+            if flow == crate::draft::Flow::Interview
+                && f == crate::draft::Flow::Generate
+                && !crate::draft::wants_generate_anyway(&req.message)
+                && !crate::draft::ready_syntax(&req.message)
+                && !crate::draft::looks_like_scene_brief(&req.message)
+            {
+                // keep interview
+            } else if matches!(
+                heuristic_flow,
+                crate::draft::Flow::Generate | crate::draft::Flow::Iterate
+            ) && f == crate::draft::Flow::Interview
+                && (heuristic_generate
+                    || crate::draft::ready_syntax(&req.message)
+                    || crate::draft::looks_like_scene_brief(&req.message)
+                    || crate::draft::wants_generate_anyway(&req.message))
+            {
+                // keep heuristic generate/iterate
+            } else {
+                flow = f;
+            }
         }
+        converse_draft_patch = parsed.draft_patch;
+        (parsed.reply, parsed.actions)
     };
 
-    // Obvious guidance never renders. A scene or outfit does not need
-    // generate/draw/make — the router or the converse agent decides.
+    if let Some(patch) = converse_draft_patch.as_ref() {
+        draft = crate::draft::merge_patch(&draft, patch);
+    }
+    // Fast-paths already applied once; skip a second pass that would double-append deltas.
+    if !draft_applied {
+        draft = crate::draft::apply_message(&draft, &req.message, flow);
+    }
+
+    // Obvious guidance never renders. Interview flow drops generate_* unless override.
+    // bare_ack_after_image was computed from the incoming session draft (pre-apply).
     let mut planned: Vec<PlannedAction> = if req.confirm {
         planned
     } else {
         planned
             .into_iter()
             .filter(|a| {
-                if matches!(a.action_type.as_str(), "generate_video") {
+                if matches!(
+                    a.action_type.as_str(),
+                    "generate_image" | "generate_video" | "run_session"
+                ) {
+                    if bare_ack_after_image {
+                        return false;
+                    }
+                    if matches!(a.action_type.as_str(), "generate_video") {
+                        return flow != crate::draft::Flow::Interview
+                            || crate::draft::wants_generate_anyway(&req.message);
+                    }
+                    if crate::router::message_is_chat_not_media(&req.message)
+                        && !crate::draft::wants_generate_anyway(&req.message)
+                    {
+                        return false;
+                    }
+                    if flow == crate::draft::Flow::Interview
+                        && !crate::draft::wants_generate_anyway(&req.message)
+                    {
+                        return false;
+                    }
                     true
-                } else if matches!(a.action_type.as_str(), "generate_image" | "run_session") {
-                    !crate::router::message_is_chat_not_media(&req.message)
                 } else {
                     true
                 }
             })
             .collect()
     };
+
+    // Interview finished (ready draft) + generate-anyway / confirm → generate.
+    if !req.confirm
+        && flow == crate::draft::Flow::Interview
+        && draft.is_ready_status()
+        && (crate::draft::wants_generate_anyway(&req.message)
+            || crate::draft::is_ready_confirm(&req.message))
+    {
+        flow = crate::draft::Flow::Generate;
+        draft.status = "ready".into();
+        let (action_type, mut args) = crate::draft::draft_to_generate_args(&draft, &req.message);
+        stamp_gen_args(&mut args, &req.message);
+        planned.push(PlannedAction { action_type, args });
+    }
+
+    // If converse produced no generate but we classified generate/iterate with a
+    // real scene (not a bare post-image ack), emit one.
+    if !req.confirm
+        && matches!(
+            flow,
+            crate::draft::Flow::Iterate | crate::draft::Flow::Generate
+        )
+        && !bare_ack_after_image
+        && !planned.iter().any(|a| {
+            matches!(
+                a.action_type.as_str(),
+                "generate_image" | "generate_video" | "run_session"
+            )
+        })
+        && (draft.has_scene()
+            || crate::draft::ready_syntax(&req.message)
+            || crate::draft::looks_like_scene_brief(&req.message)
+            || crate::genmeta::wants_reuse(&req.message)
+            || crate::draft::wants_generate_anyway(&req.message)
+            || (draft.is_ready_status() && crate::draft::is_ready_confirm(&req.message)))
+        && !crate::router::message_is_chat_not_media(&req.message)
+    {
+        draft.status = "ready".into();
+        let (action_type, mut args) = crate::draft::draft_to_generate_args(&draft, &req.message);
+        stamp_gen_args(&mut args, &req.message);
+        planned.push(PlannedAction { action_type, args });
+        if reply.trim().is_empty() || reply.contains("Happy to talk") {
+            reply = if flow == crate::draft::Flow::Iterate {
+                "Updating from the last draft and generating.".into()
+            } else {
+                "On it — I’ll make that image for you.".into()
+            };
+        }
+    }
     // Local + uncensored / Show NSFW: a refusal or empty tool prompt is not a
     // substitute scene. The user's text is what the worker should see.
     // That includes an explicit Local pin, Auto GIF, and Auto with pinned LoRAs
@@ -4662,6 +4848,77 @@ async fn chat_run(
     );
     let footer_backend = if local_backend { "local" } else { "cloud" };
 
+    // Persist pins into the draft snapshot (session pins win on name).
+    if !req.loras.is_empty() {
+        let mut merged = draft.loras.clone();
+        for pin in &req.loras {
+            let name = pin.name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            if let Some(existing) = merged
+                .iter_mut()
+                .find(|l| l.name.eq_ignore_ascii_case(name))
+            {
+                existing.name = name.to_string();
+                existing.path = pin.path.clone();
+                existing.scale = pin.scale as f64;
+            } else {
+                merged.push(crate::draft::DraftLora {
+                    name: name.to_string(),
+                    path: pin.path.clone(),
+                    scale: pin.scale as f64,
+                });
+            }
+        }
+        draft.loras = merged;
+    }
+    if !base_name.is_empty() && base_name != "none" {
+        draft.base_model = Some(base_name.clone());
+    }
+
+    let first_artifact_id = artifacts
+        .iter()
+        .find_map(|a| a.get("artifactId").and_then(|id| id.as_str()));
+    if first_artifact_id.is_some()
+        || action_results.iter().any(|ar| {
+            matches!(
+                ar.get("type").and_then(|t| t.as_str()),
+                Some("generate_image" | "generate_video" | "run_session")
+            ) && ar.get("status").and_then(|s| s.as_str()) == Some("executed")
+        })
+    {
+        let prompt_used = action_results
+            .iter()
+            .find_map(|ar| {
+                if !matches!(
+                    ar.get("type").and_then(|t| t.as_str()),
+                    Some("generate_image" | "generate_video" | "run_session")
+                ) {
+                    return None;
+                }
+                ar.get("args")
+                    .and_then(|a| a.get("prompt").or_else(|| a.get("goal")))
+                    .and_then(|p| p.as_str())
+                    .map(str::to_string)
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if draft.prompt.trim().is_empty() {
+                    req.message.clone()
+                } else {
+                    draft.prompt.clone()
+                }
+            });
+        draft = crate::draft::mark_generated(&draft, &prompt_used, first_artifact_id);
+    } else if draft.status == "ready" || draft.is_ready_status() {
+        draft.status = "ready".into();
+    } else if flow == crate::draft::Flow::Interview {
+        draft.status = "interviewing".into();
+    } else if draft.has_scene() && draft.interview.pending.is_empty() {
+        draft.status = "ready".into();
+    }
+
     Ok(json!({
         "reply": reply,
         "actions": action_results,
@@ -4672,6 +4929,8 @@ async fn chat_run(
         "civitaiQuery": if civitai_query.is_empty() { Value::Null } else { json!(civitai_query) },
         "artifacts": artifacts,
         "automationMode": mode,
+        "flow": flow.as_str(),
+        "draft": draft.to_value(),
         "route": route,
         "routeContext": {
             "backend": footer_backend,

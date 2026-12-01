@@ -7,6 +7,7 @@ mod civitai;
 mod civitai_cache;
 mod config;
 mod disk;
+mod draft;
 mod gallery;
 mod genmeta;
 mod gpu;

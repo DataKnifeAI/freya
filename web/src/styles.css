@@ -917,6 +917,44 @@ button.linkish:hover { text-decoration-color: var(--ember); }
 .compose .err { color: var(--err-on-chrome); }
 .saved-msg { margin: 0; }
 
+/* ——— Generate draft (agent flow interview / ready / iterate) ——— */
+.generate-draft {
+  margin: 0.35rem 0 0.55rem;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--line-strong);
+  background: color-mix(in srgb, var(--paper) 88%, var(--apricot) 12%);
+  display: grid;
+  gap: 0.28rem;
+}
+.generate-draft-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+.generate-draft-status {
+  font-size: 0.62rem;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  padding: 0.1rem 0.4rem;
+  border: 1px solid var(--line);
+}
+.generate-draft-status.is-interviewing { border-color: var(--apricot-deep); color: var(--apricot-deep); }
+.generate-draft-status.is-ready { border-color: var(--ember); color: var(--ember-deep); }
+.generate-draft-prompt {
+  margin: 0;
+  font-size: 0.84rem;
+  line-height: 1.4;
+  opacity: 0.9;
+}
+.generate-draft-pending { margin: 0; }
+.generate-draft-refine {
+  margin-left: auto;
+  padding: 0.15rem 0.5rem;
+  font-size: 0.68rem;
+}
+
 /* ——— Session timeline: scrollable history above the pinned composer ——— */
 .timeline {
   flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
