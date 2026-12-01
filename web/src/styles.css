@@ -724,6 +724,24 @@ textarea:focus { background: var(--chrome-field); border-bottom-color: var(--apr
 }
 .composer-send { margin-left: 0; }
 .icon-spin { display: inline-flex; animation: spin 0.9s linear infinite; }
+.icon-missing {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1em;
+  color: #c62828;
+  font-weight: 700;
+  font-size: 1.15em;
+  line-height: 1;
+}
+.icon-btn-missing {
+  color: #c62828;
+  cursor: default;
+}
+.icon-btn-missing:disabled {
+  opacity: 1;
+  color: #c62828;
+}
 .composer-divider { flex: none; width: 1px; height: 20px; background: var(--chrome-line); }
 
 /* Cloud | Local generation path */

@@ -512,7 +512,8 @@ const state = {
     // Mock starts ready so Suggest/session can demo Civitai search + LoRA cards
     civitaiConfigured: true,
     hfConfigured: false,
-    diffusionWorkerUrl: "",
+    // Mock worker so Install / missing-dep UX can be exercised without Settings.
+    diffusionWorkerUrl: "http://127.0.0.1:8188",
     chatModel: "auto",
     imageModel: "auto",
     routerModel: "auto",
@@ -2434,6 +2435,40 @@ export async function mockApi(path, opts = {}) {
           },
         ],
       },
+      {
+        id: 15,
+        postId: 25,
+        prompt: "portrait with a deleted LoRA dependency",
+        negativePrompt: "lowres, blurry",
+        sampler: "Euler a",
+        steps: 26,
+        cfg: 6.5,
+        seed: 4242,
+        clipSkip: 2,
+        size: "832x1216",
+        url: "",
+        mediaType: "image",
+        username: "archive-studio",
+        nsfw: false,
+        nsfwLevel: "None",
+        civitaiUrl: `https://civitai.com/images/15${versionQuery}`,
+        resources: [
+          { name: "IXL 2.0", type: "lora", weight: 0.8, modelVersionId: 1514920 },
+        ],
+        modelVersionIds: modelVersionId ? [modelVersionId] : [],
+        checkpoint: null,
+        checkpointInstalled: false,
+        checkpointDifferent: false,
+        missingResources: [
+          {
+            name: "IXL 2.0",
+            type: "LORA",
+            modelVersionId: 1514920,
+            installable: true,
+            destPath: "loras/IXL_2.0.safetensors",
+          },
+        ],
+      },
     ];
     if (allowNsfw) {
       items.push({
@@ -2912,6 +2947,16 @@ export async function mockApi(path, opts = {}) {
         throw new Error("Civitai API key not set — add it in Freya Settings");
       }
       const versionId = Number(m[1]);
+      // Gone-from-Civitai fixture used by missing-install UX demos.
+      if (versionId === 1514920) {
+        const err = new Error(
+          "Model not found on Civitai — this dependency cannot be resolved",
+        );
+        err.code = "civitai_model_not_found";
+        err.status = 404;
+        err.versionId = versionId;
+        throw err;
+      }
       const card =
         CIVITAI_CATALOG.find((c) => Number(c.versionId) === versionId) ||
         CIVITAI_CATALOG.find((c) =>
@@ -2943,6 +2988,15 @@ export async function mockApi(path, opts = {}) {
       );
     }
     const body = parseBody(opts);
+    if (Number(body.versionId) === 1514920) {
+      const err = new Error(
+        "Model not found on Civitai — this dependency cannot be resolved",
+      );
+      err.code = "civitai_model_not_found";
+      err.status = 404;
+      err.versionId = 1514920;
+      throw err;
+    }
     const dest = body.destPath || "";
     const activeDup = (state.installJobs || []).find(
       (j) =>

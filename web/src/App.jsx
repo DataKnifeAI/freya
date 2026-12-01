@@ -86,7 +86,12 @@ const GUIDELINES_ACK_STORAGE_KEY = "freya.guidelinesAck";
 const FAVORITES_STORAGE_KEY = "freya.civitaiFavorites";
 /** Community image favorites. Not Civitai model cards. */
 const IMAGE_FAVORITES_STORAGE_KEY = "freya.communityImageFavorites";
+/** Session-scoped map of Civitai model/version ids known missing (404). */
+const CIVITAI_GONE_STORAGE_KEY = "freya.civitaiGone";
 const COMMUNITY_PAGE_SIZE = 20;
+const CIVITAI_MISSING_CODE = "civitai_model_not_found";
+const CIVITAI_MISSING_NOTE =
+  "Cannot resolve — missing on Civitai";
 
 /** Third-party policy links (README + Settings + Guidelines tab stay in sync). */
 const POLICY_LINKS = {
@@ -2202,6 +2207,18 @@ const IconInstall = () => (
     <path d="M4 14.5h16V20H4z" />
   </Svg>
 );
+/** Animated download while a Civitai install job is in flight. */
+const IconDownloadSpin = () => (
+  <span className="icon-spin">
+    <IconDownload />
+  </span>
+);
+/** Red ! — dependency cannot be resolved (gone from Civitai). */
+const IconMissing = () => (
+  <span className="icon-missing" aria-hidden="true">
+    !
+  </span>
+);
 /** Open the image on Civitai. Color comes from the host, not this glyph. */
 const IconExternal = () => (
   <Svg>
@@ -3072,10 +3089,55 @@ function isCheckpointAsset(item) {
   return t === "checkpoint" || t === "model" || t === "ckpt";
 }
 
-function communityInstallableMissing(item) {
-  return (item?.missingResources || []).filter(
-    (r) => r && r.installable !== false && (r.modelVersionId || r.modelId),
-  );
+function communityInstallableMissing(item, installedAssets) {
+  return (item?.missingResources || []).filter((r) => {
+    if (!r || r.installable === false || !(r.modelVersionId || r.modelId)) return false;
+    // Drop deps that landed on the worker since the gallery page was fetched.
+    if (Array.isArray(installedAssets) && findInstalledResource(r, installedAssets)) {
+      return false;
+    }
+    return true;
+  });
+}
+
+/** Stable key for a Civitai model/version that 404'd. Prefer version id. */
+function civitaiGoneKey(item) {
+  if (!item) return "";
+  const vid = positiveId(item.versionId ?? item.modelVersionId);
+  if (vid) return `v:${vid}`;
+  const mid = positiveId(item.modelId ?? item.id);
+  if (mid) return `m:${mid}`;
+  return "";
+}
+
+function readCivitaiGoneMap() {
+  try {
+    const raw = sessionStorage.getItem(CIVITAI_GONE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeCivitaiGoneMap(map) {
+  try {
+    sessionStorage.setItem(CIVITAI_GONE_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    /* quota / private mode */
+  }
+}
+
+function cardFromCommunityResource(resource) {
+  if (!resource) return null;
+  return {
+    name: resource.name || `version ${resource.modelVersionId || resource.modelId}`,
+    modelType: communityInstallType(resource.type),
+    versionId: resource.modelVersionId || undefined,
+    modelId: resource.modelId || undefined,
+    destPath: resource.destPath || undefined,
+  };
 }
 
 function communityInstallType(raw) {
@@ -4105,6 +4167,33 @@ export default function App() {
   const [communityInstallId, setCommunityInstallId] = useState(null);
   const [communityMore, setCommunityMore] = useState(false);
   const [communityDetail, setCommunityDetail] = useState(null);
+  /** Keys (`v:123` / `m:456`) for Civitai models known missing this session. */
+  const [civitaiGone, setCivitaiGone] = useState(readCivitaiGoneMap);
+  const isCivitaiGone = (item) => {
+    const key = civitaiGoneKey(item);
+    return Boolean(key && civitaiGone[key]);
+  };
+  const markCivitaiGone = (item, err) => {
+    const fromErr = {
+      versionId: err?.versionId ?? item?.versionId ?? item?.modelVersionId,
+      modelId: err?.modelId ?? item?.modelId ?? item?.id,
+    };
+    const key = civitaiGoneKey(fromErr) || civitaiGoneKey(item);
+    if (!key) return;
+    setCivitaiGone((prev) => {
+      if (prev[key]) return prev;
+      const next = { ...prev, [key]: true };
+      writeCivitaiGoneMap(next);
+      return next;
+    });
+  };
+  /** Only call from install paths — never from detail/enrich lookups. */
+  const rememberMissingFromError = (item, err) => {
+    // Structured install/version 404 only — never mark gone from free-text heuristics.
+    if (err?.code !== CIVITAI_MISSING_CODE) return false;
+    markCivitaiGone(item, err);
+    return true;
+  };
   const [imageFavorites, setImageFavorites] = useState(bootstrapImageFavorites);
   const [favoriteType, setFavoriteType] = useState("LORA");
   const communitySentinelRef = useRef(null);
@@ -5252,7 +5341,8 @@ export default function App() {
         });
       }
     } catch (e) {
-      // Keep the list/suggest card usable if detail fetch misses (e.g. mock catalog vs live id).
+      // Do not mark civitaiGone here — detail 404s are often id confusion (version as
+      // model id) or mock/live catalog mismatch, not a confirmed missing install target.
       setCivitaiDetail({
         model: initial,
         related: [],
@@ -6465,7 +6555,7 @@ export default function App() {
             ),
           }));
         } catch {
-          /* ignore per-asset resolve failures */
+          /* ignore per-asset resolve failures — do not mark gone from enrich 404s */
         }
       }
     };
@@ -6519,7 +6609,7 @@ export default function App() {
           );
           merges.push({ fav, live });
         } catch {
-          /* ignore per-favorite resolve failures */
+          /* ignore per-favorite resolve failures — do not mark gone from enrich 404s */
         }
       }
     };
@@ -6638,23 +6728,31 @@ export default function App() {
     const modelId = resolveCivitaiModelId(item);
     const thumb = item.thumbnailUrl || item.imageUrls?.[0] || null;
     if (thumb) rememberCivitaiThumb({ modelId, versionId: item.versionId }, thumb);
-    const res = await api("/v1/civitai/install", {
-      method: "POST",
-      body: JSON.stringify({
-        downloadUrl: item.downloadUrl || undefined,
-        destPath: dest,
-        name: item.name,
-        baseModel: item.baseModel || undefined,
-        versionId: item.versionId || undefined,
-        modelId: modelId ?? undefined,
-        fileId: item.fileId || undefined,
-        modelType: item.modelType || undefined,
-        thumbnailUrl: thumb || undefined,
-      }),
-    });
-    // A plain download never pins. Pin-to-use calls this, then pins or selects the base.
-    await refreshDownloadJobs();
-    return { dest, jobId: res?.jobId, status: res?.status || "queued" };
+    try {
+      const res = await api("/v1/civitai/install", {
+        method: "POST",
+        body: JSON.stringify({
+          downloadUrl: item.downloadUrl || undefined,
+          destPath: dest,
+          name: item.name,
+          baseModel: item.baseModel || undefined,
+          versionId: item.versionId || undefined,
+          modelId: modelId ?? undefined,
+          fileId: item.fileId || undefined,
+          modelType: item.modelType || undefined,
+          thumbnailUrl: thumb || undefined,
+        }),
+      });
+      // A plain download never pins. Pin-to-use calls this, then pins or selects the base.
+      await refreshDownloadJobs();
+      return { dest, jobId: res?.jobId, status: res?.status || "queued" };
+    } catch (e) {
+      rememberMissingFromError(
+        { ...item, versionId: item.versionId, modelId: modelId ?? item.modelId },
+        e,
+      );
+      throw e;
+    }
   };
 
   const waitForInstallJob = async (jobId) => {
@@ -7689,6 +7787,10 @@ export default function App() {
       setError("No download URL on this card");
       return;
     }
+    if (isCivitaiGone(item)) {
+      setError(CIVITAI_MISSING_NOTE);
+      return;
+    }
     if (!hasWorker()) {
       setError(
         "Install needs a diffusion worker. Pin LoRAs manually if you want them for a later session, or use Cloud Generate via OpenRouter.",
@@ -7712,13 +7814,17 @@ export default function App() {
       // Progress is the Downloads label color cycle — no toast / status paragraph.
       setCivitaiSubview("downloads");
     } catch (e) {
-      setError(e.message);
+      if (rememberMissingFromError(item, e)) {
+        setError(CIVITAI_MISSING_NOTE);
+      } else {
+        setError(e.message);
+      }
     } finally {
       setBusy(false);
     }
   };
 
-  /** Install / Delete / Downloading… icon action for Civitai cards + detail. */
+  /** Install / Delete / Downloading… / missing icon action for Civitai cards + detail. */
   const renderInstallAction = (item) => {
     const installed = findInstalledForItem(item);
     if (installed) {
@@ -7735,6 +7841,19 @@ export default function App() {
         </button>
       );
     }
+    if (isCivitaiGone(item)) {
+      return (
+        <button
+          type="button"
+          className="ghost icon-btn icon-btn-missing"
+          disabled
+          title={CIVITAI_MISSING_NOTE}
+          aria-label={CIVITAI_MISSING_NOTE}
+        >
+          <IconMissing />
+        </button>
+      );
+    }
     const activeJob = activeJobForItem(item);
     if (activeJob) {
       return (
@@ -7745,7 +7864,7 @@ export default function App() {
           title={`Download in progress → ${activeJob.destPath || destPathForAsset(item)}`}
           aria-label="Downloading"
         >
-          <IconDownload />
+          <IconDownloadSpin />
         </button>
       );
     }
@@ -8552,15 +8671,77 @@ export default function App() {
 
   const renderCommunityActions = (item) => {
     const saved = imageFavorited(item);
-    const installableMissing = communityInstallableMissing(item);
+    const installableMissing = communityInstallableMissing(item, installedAssets);
+    const resolvableMissing = installableMissing.filter((r) => !isCivitaiGone(r));
+    const unresolvedMissing = installableMissing.filter((r) => isCivitaiGone(r));
     const queuing = communityInstallId === item.id;
-    const missingNames = installableMissing
+    const downloading = installableMissing.some((r) => {
+      const card = cardFromCommunityResource(r);
+      return card && activeJobForItem(card);
+    });
+    const missingNames = resolvableMissing
+      .map((r) => r.name)
+      .filter(Boolean)
+      .join(", ");
+    const goneNames = unresolvedMissing
       .map((r) => r.name)
       .filter(Boolean)
       .join(", ");
     const linkTone = item.civitaiUrl ? civitaiLinkTone(item.civitaiUrl, item) : "sfw";
     const linkHost = linkTone === "nsfw" ? "civitai.red" : "civitai.com";
-    const needsInstall = installableMissing.length > 0;
+    const needsInstall = resolvableMissing.length > 0;
+    const allGone = !needsInstall && unresolvedMissing.length > 0;
+    let installSlot;
+    if (allGone) {
+      installSlot = (
+        <button
+          type="button"
+          className="ghost icon-btn icon-btn-missing"
+          disabled
+          title={`${CIVITAI_MISSING_NOTE}${goneNames ? `: ${goneNames}` : ""}`}
+          aria-label={CIVITAI_MISSING_NOTE}
+        >
+          <IconMissing />
+        </button>
+      );
+    } else if (needsInstall) {
+      installSlot = (
+        <button
+          type="button"
+          className="ghost icon-btn"
+          disabled={queuing || downloading}
+          title={
+            queuing || downloading
+              ? "Downloading missing dependencies…"
+              : `Install missing${missingNames ? `: ${missingNames}` : ""}. Does not change the base.`
+          }
+          aria-label={
+            queuing || downloading ? "Downloading missing dependencies" : "Install missing"
+          }
+          onClick={(e) => {
+            e.stopPropagation();
+            void installCommunityMissing(item);
+          }}
+        >
+          {queuing || downloading ? <IconDownloadSpin /> : <IconInstall />}
+        </button>
+      );
+    } else {
+      installSlot = (
+        <button
+          type="button"
+          className="ghost icon-btn"
+          title="Clear the composer, then fill prompt, negative prompt, and generation meta"
+          aria-label="Copy input"
+          onClick={(e) => {
+            e.stopPropagation();
+            void copyImageInput(item);
+          }}
+        >
+          <IconCopy />
+        </button>
+      );
+    }
     return (
       <>
         {item.civitaiUrl ? (
@@ -8599,38 +8780,7 @@ export default function App() {
         >
           <IconStar filled={saved} />
         </button>
-        {needsInstall ? (
-          <button
-            type="button"
-            className="ghost icon-btn"
-            disabled={queuing}
-            title={
-              queuing
-                ? "Queuing…"
-                : `Install missing${missingNames ? `: ${missingNames}` : ""}. Does not change the base.`
-            }
-            aria-label={queuing ? "Queuing install" : "Install missing"}
-            onClick={(e) => {
-              e.stopPropagation();
-              void installCommunityMissing(item);
-            }}
-          >
-            {queuing ? <IconSpinner /> : <IconInstall />}
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="ghost icon-btn"
-            title="Clear the composer, then fill prompt, negative prompt, and generation meta"
-            aria-label="Copy input"
-            onClick={(e) => {
-              e.stopPropagation();
-              void copyImageInput(item);
-            }}
-          >
-            <IconCopy />
-          </button>
-        )}
+        {installSlot}
       </>
     );
   };
@@ -8658,10 +8808,19 @@ export default function App() {
 
   /** Queue missing generation resources. Does not pin or change the current base. */
   const installCommunityMissing = async (item) => {
-    const missing = communityInstallableMissing(item);
+    const missing = communityInstallableMissing(item, installedAssets).filter(
+      (r) => !isCivitaiGone(r),
+    );
     if (!missing.length) {
+      const gone = communityInstallableMissing(item, installedAssets).filter((r) =>
+        isCivitaiGone(r),
+      );
       setCommunityNote("");
-      setCommunityErr("Those files only have a name or hash, so there is no Civitai download.");
+      setCommunityErr(
+        gone.length
+          ? CIVITAI_MISSING_NOTE
+          : "Those files only have a name or hash, so there is no Civitai download.",
+      );
       return;
     }
     if (!hasWorker()) {
@@ -8675,23 +8834,22 @@ export default function App() {
     setCommunityInstallId(item.id);
     setCommunityErr("");
     let queued = 0;
+    let markedGone = 0;
     const problems = [];
     try {
       for (const resource of missing) {
-        const card = {
-          name: resource.name || `version ${resource.modelVersionId || resource.modelId}`,
-          modelType: communityInstallType(resource.type),
-          versionId: resource.modelVersionId || undefined,
-          modelId: resource.modelId || undefined,
-          destPath: resource.destPath || undefined,
-        };
-        if (findInstalledForItem(card)) continue;
+        const card = cardFromCommunityResource(resource);
+        if (!card || findInstalledForItem(card)) continue;
         try {
           await installOne(card);
           queued += 1;
         } catch (e) {
           const msg = e.message || "Install failed";
           if (/already (installed|downloading)/i.test(msg)) continue;
+          if (rememberMissingFromError(card, e)) {
+            markedGone += 1;
+            continue;
+          }
           problems.push(resource.name ? `${resource.name}: ${msg}` : msg);
         }
       }
@@ -8699,10 +8857,14 @@ export default function App() {
         setCommunityNote(
           `Queued ${queued} download${queued === 1 ? "" : "s"}. The current base is unchanged.`,
         );
-      } else if (!problems.length) {
+      } else if (!problems.length && !markedGone) {
         setCommunityNote("Those files are already installed or downloading. The current base is unchanged.");
       }
-      if (problems.length) setCommunityErr(problems.join("; "));
+      if (markedGone && !queued && !problems.length) {
+        setCommunityErr(CIVITAI_MISSING_NOTE);
+      } else if (problems.length) {
+        setCommunityErr(problems.join("; "));
+      }
     } finally {
       setCommunityInstallId(null);
     }
@@ -10033,7 +10195,7 @@ export default function App() {
                   galleryContext.modelVersionId
                     ? ` · version ${galleryContext.modelVersionId}`
                     : ""
-                }. Click an image for details. Install missing deps when shown; after install the same slot becomes Copy (clears composer, then fills prompt and meta).`
+                }. Click an image for details. Install missing deps when shown (animated download while queued); after install the same slot becomes Copy. A red ! means the dependency is missing on Civitai.`
               : "Open a model, or use a suggested or installed row, to list community images for that version."}
           </p>
           {(() => {

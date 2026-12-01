@@ -64,7 +64,12 @@ export async function api(path, opts) {
       }
       throw new Error("Unauthorized (401) — Sign in with admin username and password.");
     }
-    throw new Error(data.error || res.statusText || `HTTP ${res.status}`);
+    const err = new Error(data.error || res.statusText || `HTTP ${res.status}`);
+    if (data.code) err.code = data.code;
+    if (data.versionId != null) err.versionId = data.versionId;
+    if (data.modelId != null) err.modelId = data.modelId;
+    err.status = res.status;
+    throw err;
   }
   return data;
 }
