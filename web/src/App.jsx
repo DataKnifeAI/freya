@@ -4490,8 +4490,20 @@ export default function App() {
     persistSessionsStore(activeId, list);
   };
 
+  /** Drop an in-flight composer turn when leaving the session (Stop / busy lock). */
+  const abortActiveChatTurn = () => {
+    const ac = chatAbortRef.current;
+    if (ac) {
+      ac.abort();
+      chatAbortRef.current = null;
+    }
+    setChatStatus("");
+    setBusy(false);
+  };
+
   const startNewSession = () => {
     setConfirmDeleteId(null);
+    abortActiveChatTurn();
     const snap = snapshotCurrent();
     const blank = blankSessionEntry();
     const list = [blank, ...upsertSessionList(snap).filter((s) => s.id !== blank.id)];
@@ -4507,6 +4519,7 @@ export default function App() {
     const target = sessionsRef.current.find((s) => s.id === id);
     if (!target) return;
     setConfirmDeleteId(null);
+    abortActiveChatTurn();
     const snap = snapshotCurrent();
     const list = upsertSessionList(snap);
     persistAll(id, list);
@@ -6276,15 +6289,16 @@ export default function App() {
     ac.abort();
   };
 
-  /** Primary composer action — send a chat message; tools run per Plan/Auto/YOLO. */
+  /** Primary composer action — send a chat message; tools run per Plan/Auto/YOLO.
+   *  Returns true only when the turn applied a response (callers must not treat Stop as success). */
   const submitChat = async (overrideText, extra = {}) => {
     await flushGenMeta();
     const text = (overrideText ?? prompt).trim();
-    if (!text && !extra.confirm) return;
-    if (chatAbortRef.current) return;
+    if (!text && !extra.confirm) return false;
+    if (chatAbortRef.current) return false;
     if (generateBackend === "local" && !localBackendOk) {
       setError(localBackendReason || "Local worker unavailable");
-      return;
+      return false;
     }
     const sessionId = activeIdRef.current;
     const userText = text || session.goal || examplePrompt;
@@ -6311,11 +6325,17 @@ export default function App() {
         },
         { signal: ac.signal },
       );
-      if (ac.signal.aborted || activeIdRef.current !== sessionId) return;
+      if (ac.signal.aborted || activeIdRef.current !== sessionId) return false;
       applyChatResponse(data, userText);
-      const g = await api("/v1/gallery");
-      if (ac.signal.aborted || activeIdRef.current !== sessionId) return;
-      setGallery(g.items || []);
+      try {
+        const g = await api("/v1/gallery");
+        if (!ac.signal.aborted && activeIdRef.current === sessionId) {
+          setGallery(g.items || []);
+        }
+      } catch {
+        /* gallery refresh is best-effort after a successful turn */
+      }
+      return true;
     } catch (e) {
       if (ac.signal.aborted || isAbortError(e)) {
         if (activeIdRef.current === sessionId) {
@@ -6326,13 +6346,15 @@ export default function App() {
             setSavedMsg((prev) => (prev === "Stopped" ? "" : prev));
           }, 1600);
         }
-        return;
+        return false;
       }
       if (activeIdRef.current === sessionId) setError(e.message);
+      return false;
     } finally {
       if (chatAbortRef.current === ac) chatAbortRef.current = null;
       setChatStatus("");
-      if (activeIdRef.current === sessionId) setBusy(false);
+      // Always release composer busy for this turn (session switch aborts first).
+      setBusy(false);
     }
   };
 
@@ -7198,13 +7220,14 @@ export default function App() {
 
   const confirmPendingActions = async () => {
     if (!pendingPlan?.actions?.length) return;
-    await submitChat(pendingPlan.goal || prompt || examplePrompt, {
+    const ok = await submitChat(pendingPlan.goal || prompt || examplePrompt, {
       confirm: true,
       actions: pendingPlan.actions.map((a) => ({
         type: a.type,
         args: a.args || {},
       })),
     });
+    if (!ok) return;
     setPendingPlan(null);
     setPendingQuestion(null);
     setSavedMsg("Confirmed — Freya ran the proposed tools.");
@@ -7244,10 +7267,11 @@ export default function App() {
       }
       return false;
     });
-    await submitChat(pendingPlan.goal || prompt || examplePrompt, {
+    const ok = await submitChat(pendingPlan.goal || prompt || examplePrompt, {
       confirm: true,
       actions: actions.map((a) => ({ type: a.type, args: a.args || {} })),
     });
+    if (!ok) return;
     setPendingPlan(null);
     setPendingQuestion(null);
   };
