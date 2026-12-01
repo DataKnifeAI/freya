@@ -3257,9 +3257,7 @@ async fn civitai_install_inner(
         let resolved = civ
             .resolve_version_download(version_id, req.file_id, req.file_hash.as_deref())
             .await
-            .map_err(|e| {
-                ApiError::from_civitai_resolve(e, Some(version_id), req.model_id)
-            })?;
+            .map_err(|e| ApiError::from_civitai_resolve(e, Some(version_id), req.model_id))?;
         req.download_url = resolved.download_url;
         if req.version_id.is_none() {
             req.version_id = Some(resolved.version_id);
@@ -6860,10 +6858,7 @@ pub async fn civitai_model(
 ) -> ApiResult<Json<serde_json::Value>> {
     let allow_nsfw = state.config.read().await.alignment_prefs().allow_nsfw_local;
     let civ = state.civitai.read().await;
-    let detail = civ
-        .get_model(id, allow_nsfw)
-        .await
-        .map_err(|e| ApiError::from_civitai_resolve(e, None, Some(id)))?;
+    let detail = civ.get_model(id, allow_nsfw).await.map_err(ApiError::from)?;
     Ok(civitai_detail_response(detail))
 }
 
@@ -7872,17 +7867,11 @@ impl ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
-        // Include the cause chain (e.g. "civitai search: civitai 400: …") for operators.
-        let msg = format!("{e:#}");
-        if crate::civitai::is_civitai_model_missing(&msg) {
-            ApiError::CivitaiMissing {
-                message: "Model not found on Civitai — this dependency cannot be resolved".into(),
-                version_id: None,
-                model_id: None,
-            }
-        } else {
-            ApiError::Msg(msg)
-        }
+        // Keep the cause chain for operators. Do NOT map every civitai 404 into
+        // CivitaiMissing — search / community-image failures must stay as Msg so
+        // callers see the real upstream error. Install and model-version routes
+        // use `from_civitai_resolve` instead.
+        ApiError::Msg(format!("{e:#}"))
     }
 }
 

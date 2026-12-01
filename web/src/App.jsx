@@ -3129,17 +3129,6 @@ function writeCivitaiGoneMap(map) {
   }
 }
 
-function isCivitaiMissingError(err) {
-  if (!err) return false;
-  if (err.code === CIVITAI_MISSING_CODE) return true;
-  if (Number(err.status) === 404 && /model not found|civitai 404/i.test(String(err.message || ""))) {
-    return true;
-  }
-  return /civitai_model_not_found|model not found on civitai|civitai 404.*model not found/i.test(
-    String(err.message || err || ""),
-  );
-}
-
 function cardFromCommunityResource(resource) {
   if (!resource) return null;
   return {
@@ -4198,8 +4187,10 @@ export default function App() {
       return next;
     });
   };
+  /** Only call from install paths — never from detail/enrich lookups. */
   const rememberMissingFromError = (item, err) => {
-    if (!isCivitaiMissingError(err)) return false;
+    // Structured install/version 404 only — never mark gone from free-text heuristics.
+    if (err?.code !== CIVITAI_MISSING_CODE) return false;
     markCivitaiGone(item, err);
     return true;
   };
@@ -5350,11 +5341,8 @@ export default function App() {
         });
       }
     } catch (e) {
-      rememberMissingFromError(
-        { ...item, versionId: versionId ?? item.versionId, modelId: civitaiId ?? item.modelId },
-        e,
-      );
-      // Keep the list/suggest card usable if detail fetch misses (e.g. mock catalog vs live id).
+      // Do not mark civitaiGone here — detail 404s are often id confusion (version as
+      // model id) or mock/live catalog mismatch, not a confirmed missing install target.
       setCivitaiDetail({
         model: initial,
         related: [],
@@ -6566,9 +6554,8 @@ export default function App() {
               Array.isArray(m.loras) ? { ...m, loras: m.loras.map(applyThumb) } : m,
             ),
           }));
-        } catch (e) {
-          rememberMissingFromError(asset, e);
-          /* ignore per-asset resolve failures */
+        } catch {
+          /* ignore per-asset resolve failures — do not mark gone from enrich 404s */
         }
       }
     };
@@ -6621,9 +6608,8 @@ export default function App() {
             fav.fileId ?? model.fileId,
           );
           merges.push({ fav, live });
-        } catch (e) {
-          rememberMissingFromError(fav, e);
-          /* ignore per-favorite resolve failures */
+        } catch {
+          /* ignore per-favorite resolve failures — do not mark gone from enrich 404s */
         }
       }
     };

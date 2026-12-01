@@ -2441,11 +2441,15 @@ mod tests {
         assert!(is_civitai_model_missing(
             r#"civitai get model version: civitai 404 Not Found: {"error":"Model not found"}"#
         ));
-        assert!(is_civitai_model_missing("civitai model version 1514920: not found"));
+        assert!(is_civitai_model_missing(
+            "civitai model version 1514920: not found"
+        ));
         assert!(!is_civitai_model_missing(
             "civitai 429: rate limited (no stale cache). Retry after backoff."
         ));
-        assert!(!is_civitai_model_missing("already installed at loras/x.safetensors"));
+        assert!(!is_civitai_model_missing(
+            "already installed at loras/x.safetensors"
+        ));
     }
 
     #[test]
