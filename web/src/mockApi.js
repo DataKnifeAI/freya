@@ -1675,19 +1675,36 @@ function applyMockDraft(draft, message, flow) {
   const next = normalizeMockDraft(draft);
   const msg = String(message || "").trim();
   if (!msg) return next;
+  const mediaAsk = directMediaAsk(msg);
+  if (mediaAsk === "gif" || mediaAsk === "video" || mediaAsk === "series" || mediaAsk === "picture") {
+    next.modality = mediaAsk === "series" ? "series" : mediaAsk;
+  }
   if (flow === "interview") {
-    next.status = "interviewing";
-    if (!next.prompt.trim()) next.prompt = msg;
-    else if (msg.split(/\s+/).length <= 24 && !messageIsChatNotMedia(msg)) {
+    const freshAfterImage =
+      Boolean(next.lastArtifactId) &&
+      next.status !== "interviewing" &&
+      next.status !== "ready" &&
+      !looksLikeDelta(msg);
+    if (freshAfterImage || !next.prompt.trim()) {
+      next.prompt = msg;
+      next.interview = { answered: [], pending: ["setting", "mood"], notes: null };
+    } else if (msg.split(/\s+/).length <= 24 && !messageIsChatNotMedia(msg)) {
       next.prompt = `${next.prompt.replace(/\.$/, "")}, ${msg}`;
     }
+    next.status = "interviewing";
     if (!(next.interview.pending || []).length) {
       next.interview.pending = ["setting", "mood"];
     }
     return next;
   }
+  if (/^(go|yes|ok|okay|y)$/i.test(msg) && next.lastArtifactId && next.status !== "ready") {
+    // Bare ack after an image — leave draft alone; do not re-render.
+    return next;
+  }
   if (flow === "iterate" && looksLikeDelta(msg) && next.prompt.trim()) {
-    next.prompt = `${next.prompt.replace(/\.$/, "")}; ${msg}`;
+    if (!next.prompt.toLowerCase().includes(msg.toLowerCase())) {
+      next.prompt = `${next.prompt.replace(/\.$/, "")}; ${msg}`;
+    }
   } else if (!/^(go|yes|ok|okay|generate|just generate|generate anyway)$/i.test(msg)) {
     if (
       next.prompt.trim() &&

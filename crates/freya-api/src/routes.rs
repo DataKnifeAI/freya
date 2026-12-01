@@ -4303,6 +4303,8 @@ async fn chat_run(
     // Session generate draft (interview / direct / iterate).
     let session_draft_value = req.session.as_ref().and_then(|s| s.get("draft"));
     let mut draft = crate::draft::GenerateDraft::from_value(session_draft_value);
+    // Capture before apply_message — Iterate must not flip idle→ready and defeat this gate.
+    let bare_ack_after_image = crate::draft::bare_ack_suppresses_generate(&draft, &req.message);
     let mut flow = crate::draft::classify(&req.message, &draft);
     let mut converse_draft_patch: Option<Value> = None;
     let mut draft_applied = false;
@@ -4562,13 +4564,8 @@ async fn chat_run(
         draft = crate::draft::apply_message(&draft, &req.message, flow);
     }
 
-    // Bare "ok"/"yes" after an image must not re-render unless draft is explicitly ready.
-    let bare_ack_after_image = crate::draft::is_ready_confirm(&req.message)
-        && draft.has_last_artifact()
-        && !draft.is_ready_status()
-        && !crate::draft::wants_generate_anyway(&req.message);
-
     // Obvious guidance never renders. Interview flow drops generate_* unless override.
+    // bare_ack_after_image was computed from the incoming session draft (pre-apply).
     let mut planned: Vec<PlannedAction> = if req.confirm {
         planned
     } else {

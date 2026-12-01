@@ -557,20 +557,14 @@ pub fn apply_message(draft: &GenerateDraft, message: &str, flow: Flow) -> Genera
     let lower = msg.to_ascii_lowercase();
     let ask = router::direct_media_ask(msg);
 
+    // Only change modality on an explicit media ask. Preserve gif/video/series
+    // across interview answers and generate-anyway unless the user asks for a still.
     match ask {
         DirectMedia::Gif => out.modality = "gif".into(),
         DirectMedia::Video => out.modality = "video".into(),
         DirectMedia::Series => out.modality = "series".into(),
         DirectMedia::Picture => out.modality = "picture".into(),
-        DirectMedia::None => {
-            // Still generate / interview / iterate without motion wording → still image.
-            if matches!(flow, Flow::Generate | Flow::Interview | Flow::Iterate)
-                && matches!(out.modality.as_str(), "gif" | "video" | "series")
-                && !looks_like_delta(msg)
-            {
-                out.modality = "picture".into();
-            }
-        }
+        DirectMedia::None => {}
     }
 
     if router::looks_like_tag_prompt(&lower) || lower.starts_with("prompt:") {
@@ -582,15 +576,17 @@ pub fn apply_message(draft: &GenerateDraft, message: &str, flow: Flow) -> Genera
 
     match flow {
         Flow::Interview => {
-            // Fresh subject after a finished image: replace, don't append onto last prompt.
+            // After a finished image, any new interview ask starts a fresh draft
+            // (short subjects and longer "help me make …" alike).
             let fresh_after_image = draft.has_last_artifact()
                 && draft.status != "interviewing"
                 && draft.status != "ready"
-                && is_short_subject(msg);
+                && !looks_like_delta(msg);
             if fresh_after_image || out.prompt.trim().is_empty() {
                 out.prompt = msg.to_string();
                 out.interview.pending = default_pending_topics(msg);
                 out.interview.answered.clear();
+                out.status = "interviewing".into();
             } else if !out.prompt.eq_ignore_ascii_case(msg)
                 && !looks_like_delta(msg)
                 && !prompt_already_contains(&out.prompt, msg)
@@ -599,15 +595,23 @@ pub fn apply_message(draft: &GenerateDraft, message: &str, flow: Flow) -> Genera
                 && !router::message_is_chat_not_media(msg)
             {
                 out.prompt = format!("{}, {}", out.prompt.trim_end_matches('.'), msg);
-            }
-            if out.interview.pending.is_empty() && !out.has_scene() {
-                out.interview.pending = default_pending_topics(msg);
-            }
-            // Keep ready when scene is complete; otherwise stay interviewing.
-            if out.has_scene() && out.interview.pending.is_empty() {
-                out.status = "ready".into();
+                if out.interview.pending.is_empty() && !out.has_scene() {
+                    out.interview.pending = default_pending_topics(msg);
+                }
+                if out.has_scene() && out.interview.pending.is_empty() {
+                    out.status = "ready".into();
+                } else {
+                    out.status = "interviewing".into();
+                }
             } else {
-                out.status = "interviewing".into();
+                if out.interview.pending.is_empty() && !out.has_scene() {
+                    out.interview.pending = default_pending_topics(msg);
+                }
+                if out.has_scene() && out.interview.pending.is_empty() {
+                    out.status = "ready".into();
+                } else {
+                    out.status = "interviewing".into();
+                }
             }
         }
         Flow::Generate => {
@@ -640,16 +644,19 @@ pub fn apply_message(draft: &GenerateDraft, message: &str, flow: Flow) -> Genera
                     out.prompt = format!("{}, {}", out.prompt.trim_end_matches('.'), incoming);
                 }
             }
-            if !matches!(out.modality.as_str(), "gif" | "video" | "series") {
-                out.modality = "picture".into();
-            }
-            if media_ask_is_render(ask) && matches!(ask, DirectMedia::Picture) {
+            // Default still only when modality unset; never clobber gif/video/series
+            // unless the user explicitly asked for a still (handled above).
+            if out.modality.trim().is_empty() {
                 out.modality = "picture".into();
             }
             out.status = "ready".into();
             out.interview.pending.clear();
         }
         Flow::Iterate => {
+            // Bare ack after an image: leave draft untouched (do not mark ready).
+            if is_ready_confirm(msg) && !wants_generate_anyway(msg) {
+                return out;
+            }
             if looks_like_delta(msg)
                 && !genmeta::settings_command_only(msg)
                 && !genmeta::reuse_command_only(msg)
@@ -667,6 +674,15 @@ pub fn apply_message(draft: &GenerateDraft, message: &str, flow: Flow) -> Genera
         }
     }
     out
+}
+
+/// Gate used by `/v1/chat`: bare ack after a finished image must not re-render.
+/// Evaluated against the **incoming** session draft (before `apply_message`).
+pub fn bare_ack_suppresses_generate(incoming: &GenerateDraft, message: &str) -> bool {
+    is_ready_confirm(message)
+        && incoming.has_last_artifact()
+        && !incoming.is_ready_status()
+        && !wants_generate_anyway(message)
 }
 
 fn prompt_already_contains(prompt: &str, fragment: &str) -> bool {
@@ -924,6 +940,54 @@ mod tests {
         assert!(!d.is_ready_status());
         assert_ne!(classify("ok", &d), Flow::Generate);
         assert_ne!(classify("yes", &d), Flow::Generate);
+        // Routes path: gate uses incoming draft; apply must not flip idle→ready on ack.
+        assert!(bare_ack_suppresses_generate(&d, "ok"));
+        assert!(bare_ack_suppresses_generate(&d, "yes"));
+        let flow = classify("ok", &d);
+        let after = apply_message(&d, "ok", flow);
+        assert!(!after.is_ready_status(), "ack must not mark draft ready");
+        // Simulate emit-generate condition from chat_run (gate from *incoming* draft).
+        let would_emit = matches!(flow, Flow::Iterate | Flow::Generate)
+            && !bare_ack_suppresses_generate(&d, "ok")
+            && (after.has_scene() || (after.is_ready_status() && is_ready_confirm("ok")));
+        assert!(!would_emit, "chat_run must not emit generate for bare ack");
+    }
+
+    #[test]
+    fn help_me_after_image_replaces_prompt() {
+        let mut d = GenerateDraft::default();
+        d.prompt = "a pixel slime in a forest".into();
+        d.last_artifact_id = Some("abc".into());
+        d.status = "idle".into();
+        let msg = "help me make a pixel game asset slime character";
+        let next = apply_message(&d, msg, Flow::Interview);
+        assert_eq!(next.prompt, msg);
+        assert_eq!(next.status, "interviewing");
+        assert!(!next.prompt.contains("forest"));
+    }
+
+    #[test]
+    fn motion_modality_preserved_on_generate_anyway() {
+        let mut d = GenerateDraft::default();
+        d.modality = "gif".into();
+        d.prompt = "a cat waving".into();
+        d.status = "ready".into();
+        let next = apply_message(&d, "just generate", Flow::Generate);
+        assert_eq!(next.modality, "gif");
+    }
+
+    #[test]
+    fn still_ask_overrides_gif_modality() {
+        let mut d = GenerateDraft::default();
+        d.modality = "gif".into();
+        d.prompt = "a cat waving".into();
+        d.status = "idle".into();
+        let next = apply_message(
+            &d,
+            "draw me a winged warrior by a canyon waterfall",
+            Flow::Generate,
+        );
+        assert_eq!(next.modality, "picture");
     }
 
     #[test]
@@ -945,20 +1009,6 @@ mod tests {
         assert_eq!(once.prompt.matches("make it night").count(), 1);
         let twice = apply_message(&once, "make it night", Flow::Iterate);
         assert_eq!(twice.prompt.matches("make it night").count(), 1);
-    }
-
-    #[test]
-    fn still_after_gif_resets_modality() {
-        let mut d = GenerateDraft::default();
-        d.modality = "gif".into();
-        d.prompt = "a cat waving".into();
-        d.status = "idle".into();
-        let next = apply_message(
-            &d,
-            "draw me a winged warrior by a canyon waterfall",
-            Flow::Generate,
-        );
-        assert_eq!(next.modality, "picture");
     }
 
     #[test]
