@@ -10110,7 +10110,7 @@ export default function App() {
           onClick={() => setCommunityDetail(null)}
         >
           <div
-            className="civitai-modal community-image-modal"
+            className="civitai-modal community-image-modal civitai-asset-modal"
             role="dialog"
             aria-modal="true"
             aria-label="Community image"
@@ -10125,53 +10125,55 @@ export default function App() {
                 </button>
               </div>
             </div>
-            <div className="civitai-modal-gallery">
-              <CommunityMedia item={communityDetail} variant="modal" alt="" />
-            </div>
-            <div className="civitai-modal-body">
-              <p>{communityDetail.prompt || "No prompt"}</p>
-              {communityDetail.negativePrompt || communityDetail.negative ? (
+            <div className="civitai-asset-modal-main">
+              <div className="civitai-modal-gallery">
+                <CommunityMedia item={communityDetail} variant="modal" alt="" />
+              </div>
+              <div className="civitai-modal-body">
+                <p>{communityDetail.prompt || "No prompt"}</p>
+                {communityDetail.negativePrompt || communityDetail.negative ? (
+                  <p className="hint">
+                    Negative: {communityDetail.negativePrompt || communityDetail.negative}
+                  </p>
+                ) : null}
                 <p className="hint">
-                  Negative: {communityDetail.negativePrompt || communityDetail.negative}
+                  {[
+                    communityDetail.sampler ?? communityDetail.meta?.sampler,
+                    (communityDetail.steps ?? communityDetail.meta?.steps) != null
+                      ? `${communityDetail.steps ?? communityDetail.meta?.steps} steps`
+                      : "",
+                    (communityDetail.cfg ?? communityDetail.meta?.cfg) != null
+                      ? `CFG ${communityDetail.cfg ?? communityDetail.meta?.cfg}`
+                      : "",
+                    (communityDetail.seed ?? communityDetail.meta?.seed) != null
+                      ? `seed ${communityDetail.seed ?? communityDetail.meta?.seed}`
+                      : "",
+                    (communityDetail.clipSkip ?? communityDetail.meta?.clipSkip) != null
+                      ? `clip skip ${communityDetail.clipSkip ?? communityDetail.meta?.clipSkip}`
+                      : "",
+                    communityDetail.size || communityDetail.meta?.size || "",
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
                 </p>
-              ) : null}
-              <p className="hint">
-                {[
-                  communityDetail.sampler ?? communityDetail.meta?.sampler,
-                  (communityDetail.steps ?? communityDetail.meta?.steps) != null
-                    ? `${communityDetail.steps ?? communityDetail.meta?.steps} steps`
-                    : "",
-                  (communityDetail.cfg ?? communityDetail.meta?.cfg) != null
-                    ? `CFG ${communityDetail.cfg ?? communityDetail.meta?.cfg}`
-                    : "",
-                  (communityDetail.seed ?? communityDetail.meta?.seed) != null
-                    ? `seed ${communityDetail.seed ?? communityDetail.meta?.seed}`
-                    : "",
-                  (communityDetail.clipSkip ?? communityDetail.meta?.clipSkip) != null
-                    ? `clip skip ${communityDetail.clipSkip ?? communityDetail.meta?.clipSkip}`
-                    : "",
-                  communityDetail.size || communityDetail.meta?.size || "",
-                ]
-                  .filter(Boolean)
-                  .join(" · ")}
-              </p>
-              {communityCheckpointLine(communityDetail) ? (
-                <p className="agent-gallery-checkpoint">{communityCheckpointLine(communityDetail)}</p>
-              ) : null}
-              {(communityDetail.resources || []).some(
-                (r) => !isCheckpointAsset({ modelType: r?.type, type: r?.type }),
-              ) ? (
-                <p className="hint">
-                  Also used:{" "}
-                  {(communityDetail.resources || [])
-                    .filter((r) => !isCheckpointAsset({ modelType: r?.type, type: r?.type }))
-                    .map((r) => {
-                      const weight = r.weight != null ? ` ${r.weight}` : "";
-                      return `${r.name}${r.type ? ` (${r.type}${weight})` : ""}`;
-                    })
-                    .join(", ")}
-                </p>
-              ) : null}
+                {communityCheckpointLine(communityDetail) ? (
+                  <p className="agent-gallery-checkpoint">{communityCheckpointLine(communityDetail)}</p>
+                ) : null}
+                {(communityDetail.resources || []).some(
+                  (r) => !isCheckpointAsset({ modelType: r?.type, type: r?.type }),
+                ) ? (
+                  <p className="hint">
+                    Also used:{" "}
+                    {(communityDetail.resources || [])
+                      .filter((r) => !isCheckpointAsset({ modelType: r?.type, type: r?.type }))
+                      .map((r) => {
+                        const weight = r.weight != null ? ` ${r.weight}` : "";
+                        return `${r.name}${r.type ? ` (${r.type}${weight})` : ""}`;
+                      })
+                      .join(", ")}
+                  </p>
+                ) : null}
+              </div>
             </div>
           </div>
         </div>
