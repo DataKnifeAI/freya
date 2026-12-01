@@ -734,8 +734,8 @@ function resolveInitialTheme() {
 
 const MODE_HINTS = {
   plan: "Plan — Freya proposes tool calls (generate/install). Confirm before they run.",
-  auto: "Auto — Freya runs tools, but asks when installs are ambiguous.",
-  yolo: "YOLO — Freya runs tools freely (generate, search, install when a worker is set).",
+  auto: "Auto — Freya runs tools when the draft is ready; asks when installs are ambiguous.",
+  yolo: "YOLO — Same draft judgment as Auto (interviews when incomplete); when ready, runs installs/generates without Confirm or multi-install pause.",
 };
 
 /** Auto-only placeholders until live lists arrive from GET /v1/models. */
@@ -1788,7 +1788,7 @@ function readStoredMode() {
   } catch {
     /* ignore */
   }
-  return "plan";
+  return "auto";
 }
 
 function readStoredModels() {
@@ -2016,6 +2016,12 @@ const Svg = ({ children, filled = false }) => (
 const IconSend = () => (
   <Svg>
     <path d="M12 19V5M5 12l7-7 7 7" />
+  </Svg>
+);
+/** Stop in-flight chat turn — filled square (common chat abort glyph). */
+const IconStop = () => (
+  <Svg filled>
+    <rect x="7" y="7" width="10" height="10" rx="1.5" />
   </Svg>
 );
 /** Plan mode — checklist / proposed steps. */
@@ -4327,6 +4333,8 @@ export default function App() {
   const workspaceRef = useRef(null);
   const workspaceSplitRef = useRef(workspaceSplit);
   const civitaiAbortRef = useRef(null);
+  /** AbortController for the in-flight composer chat turn (Stop). */
+  const chatAbortRef = useRef(null);
   const pinUseLockRef = useRef(new Set());
   const lastCivitaiSearchQRef = useRef("");
 
@@ -4482,8 +4490,20 @@ export default function App() {
     persistSessionsStore(activeId, list);
   };
 
+  /** Drop an in-flight composer turn when leaving the session (Stop / busy lock). */
+  const abortActiveChatTurn = () => {
+    const ac = chatAbortRef.current;
+    if (ac) {
+      ac.abort();
+      chatAbortRef.current = null;
+    }
+    setChatStatus("");
+    setBusy(false);
+  };
+
   const startNewSession = () => {
     setConfirmDeleteId(null);
+    abortActiveChatTurn();
     const snap = snapshotCurrent();
     const blank = blankSessionEntry();
     const list = [blank, ...upsertSessionList(snap).filter((s) => s.id !== blank.id)];
@@ -4499,6 +4519,7 @@ export default function App() {
     const target = sessionsRef.current.find((s) => s.id === id);
     if (!target) return;
     setConfirmDeleteId(null);
+    abortActiveChatTurn();
     const snap = snapshotCurrent();
     const list = upsertSessionList(snap);
     persistAll(id, list);
@@ -6262,17 +6283,31 @@ export default function App() {
     return body;
   };
 
-  /** Primary composer action — send a chat message; tools run per Plan/Auto/YOLO. */
+  const isAbortError = (err) =>
+    err?.name === "AbortError" || /aborted|abort/i.test(String(err?.message || ""));
+
+  /** Abort the in-flight composer chat turn (Stop). Ignores late responses via signal. */
+  const stopChat = () => {
+    const ac = chatAbortRef.current;
+    if (!ac) return;
+    ac.abort();
+  };
+
+  /** Primary composer action — send a chat message; tools run per Plan/Auto/YOLO.
+   *  Returns true only when the turn applied a response (callers must not treat Stop as success). */
   const submitChat = async (overrideText, extra = {}) => {
     await flushGenMeta();
     const text = (overrideText ?? prompt).trim();
-    if (!text && !extra.confirm) return;
+    if (!text && !extra.confirm) return false;
+    if (chatAbortRef.current) return false;
     if (generateBackend === "local" && !localBackendOk) {
       setError(localBackendReason || "Local worker unavailable");
-      return;
+      return false;
     }
     const sessionId = activeIdRef.current;
     const userText = text || session.goal || examplePrompt;
+    const ac = new AbortController();
+    chatAbortRef.current = ac;
     setBusy(true);
     setChatStatus("Thinking");
     setError("");
@@ -6286,19 +6321,48 @@ export default function App() {
         );
         setPrompt("");
       }
-      const data = await postChat(chatBody(userText, extra), (status) => {
-        if (activeIdRef.current === sessionId) setChatStatus(status);
-      });
-      if (activeIdRef.current !== sessionId) return;
+      const data = await postChat(
+        chatBody(userText, extra),
+        (status) => {
+          if (ac.signal.aborted) return;
+          if (activeIdRef.current === sessionId) setChatStatus(status);
+        },
+        { signal: ac.signal },
+      );
+      if (ac.signal.aborted || activeIdRef.current !== sessionId) return false;
       applyChatResponse(data, userText);
-      const g = await api("/v1/gallery");
-      if (activeIdRef.current !== sessionId) return;
-      setGallery(g.items || []);
+      try {
+        const g = await api("/v1/gallery");
+        if (!ac.signal.aborted && activeIdRef.current === sessionId) {
+          setGallery(g.items || []);
+        }
+      } catch {
+        /* gallery refresh is best-effort after a successful turn */
+      }
+      // Confirm callers must not clear pendingPlan / toast on a different session.
+      return activeIdRef.current === sessionId && !ac.signal.aborted;
     } catch (e) {
+      if (ac.signal.aborted || isAbortError(e)) {
+        if (activeIdRef.current === sessionId) {
+          setError("");
+          setSavedMsg("Stopped");
+          if (saveFlashTimerRef.current) clearTimeout(saveFlashTimerRef.current);
+          saveFlashTimerRef.current = setTimeout(() => {
+            setSavedMsg((prev) => (prev === "Stopped" ? "" : prev));
+          }, 1600);
+        }
+        return false;
+      }
       if (activeIdRef.current === sessionId) setError(e.message);
+      return false;
     } finally {
-      setChatStatus("");
-      if (activeIdRef.current === sessionId) setBusy(false);
+      // Only the owning turn clears UI. If session switch aborted us and a newer
+      // turn already owns chatAbortRef, leave its busy/Stop state alone.
+      if (chatAbortRef.current === ac) {
+        chatAbortRef.current = null;
+        setChatStatus("");
+        setBusy(false);
+      }
     }
   };
 
@@ -7164,13 +7228,14 @@ export default function App() {
 
   const confirmPendingActions = async () => {
     if (!pendingPlan?.actions?.length) return;
-    await submitChat(pendingPlan.goal || prompt || examplePrompt, {
+    const ok = await submitChat(pendingPlan.goal || prompt || examplePrompt, {
       confirm: true,
       actions: pendingPlan.actions.map((a) => ({
         type: a.type,
         args: a.args || {},
       })),
     });
+    if (!ok) return;
     setPendingPlan(null);
     setPendingQuestion(null);
     setSavedMsg("Confirmed — Freya ran the proposed tools.");
@@ -7210,10 +7275,11 @@ export default function App() {
       }
       return false;
     });
-    await submitChat(pendingPlan.goal || prompt || examplePrompt, {
+    const ok = await submitChat(pendingPlan.goal || prompt || examplePrompt, {
       confirm: true,
       actions: actions.map((a) => ({ type: a.type, args: a.args || {} })),
     });
+    if (!ok) return;
     setPendingPlan(null);
     setPendingQuestion(null);
   };
@@ -9902,7 +9968,7 @@ export default function App() {
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
-                  if (!busy && prompt.trim()) submitChat();
+                  if (!busy && !chatStatus && prompt.trim()) submitChat();
                 }
               }}
               placeholder={examplePrompt}
@@ -10170,16 +10236,22 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  className="primary icon-btn icon-btn-primary composer-send"
-                  disabled={primaryLocked || busy || !prompt.trim()}
-                  onClick={() => submitChat()}
+                  className={`primary icon-btn icon-btn-primary composer-send${chatStatus ? " composer-stop" : ""}`}
+                  disabled={chatStatus ? false : primaryLocked || busy || !prompt.trim()}
+                  onClick={() => (chatStatus ? stopChat() : submitChat())}
                   title={
-                    primaryLocked ? primaryLockReason : busy ? "Working…" : "Send message"
+                    chatStatus
+                      ? "Stop"
+                      : primaryLocked
+                        ? primaryLockReason
+                        : busy
+                          ? "Working…"
+                          : "Send message"
                   }
-                  aria-label={busy ? "Working" : "Send message"}
+                  aria-label={chatStatus ? "Stop" : busy ? "Working" : "Send message"}
                 >
-                  {busy ? <IconSpinner /> : <IconSend />}
-                  <span className="sr-only">{busy ? "Working…" : "Send"}</span>
+                  {chatStatus ? <IconStop /> : busy ? <IconSpinner /> : <IconSend />}
+                  <span className="sr-only">{chatStatus ? "Stop" : busy ? "Working…" : "Send"}</span>
                 </button>
                 <button
                   type="button"
@@ -12484,10 +12556,11 @@ export default function App() {
           <HelpSection id="help-modes" title="Plan / Auto / YOLO" active={helpFocus === "help-modes"}>
             <p>
               <strong>Plan</strong> — Freya proposes tool calls; confirm before they run.{" "}
-              <strong>Auto</strong> — runs tools, asks when installs or character/LoRA choice are
-              ambiguous. <strong>YOLO</strong> — picks and runs (generate, search, install when a
-              worker is set). For character likeness, Freya prefers Installed base+LoRA combos
-              before Civitai.
+              <strong>Auto</strong> — interviews when the draft is incomplete; runs when ready;
+              asks when installs are ambiguous. <strong>YOLO</strong> — same draft judgment
+              (still interviews when incomplete); when enough context, runs installs/generates
+              freely with no Confirm and no multi-install pause. For character likeness, Freya
+              prefers Installed base+LoRA combos before Civitai.
             </p>
           </HelpSection>
         </section>

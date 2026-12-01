@@ -74,12 +74,45 @@ export async function api(path, opts) {
   return data;
 }
 
+function abortError() {
+  return typeof DOMException !== "undefined"
+    ? new DOMException("Aborted", "AbortError")
+    : Object.assign(new Error("Aborted"), { name: "AbortError" });
+}
+
+function throwIfAborted(signal) {
+  if (signal?.aborted) throw abortError();
+}
+
+/** Yield so an AbortController can cancel a mock chat turn mid-flight. */
+function waitAbortable(ms, signal) {
+  throwIfAborted(signal);
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      reject(abortError());
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 /** Chat turn. Live API streams status lines, then one result object. */
-export async function postChat(body, onStatus) {
+export async function postChat(body, onStatus, opts = {}) {
+  const signal = opts?.signal;
+  throwIfAborted(signal);
+
   if (isMockMode()) {
     onStatus?.("Thinking");
     const msgs = Array.isArray(body?.messages) ? body.messages : [];
     if (!body?.confirm && msgs.length === 0) onStatus?.("Searching");
+    // Short delay so Stop can abort before the mock reply lands.
+    await waitAbortable(280, signal);
+    throwIfAborted(signal);
     return mockApi("/v1/chat", { method: "POST", body: JSON.stringify(body) });
   }
 
@@ -91,6 +124,7 @@ export async function postChat(body, onStatus) {
       ...apiAuthHeaders(),
     },
     body: JSON.stringify({ ...body, stream: true }),
+    signal,
   });
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
@@ -119,49 +153,69 @@ export async function postChat(body, onStatus) {
     const data = await res.json();
     return data;
   }
-  const decoder = new TextDecoder();
-  let buf = "";
-  let result = null;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) {
-      buf += decoder.decode();
-      break;
-    }
-    buf += decoder.decode(value, { stream: true });
-    let idx;
-    while ((idx = buf.indexOf("\n")) >= 0) {
-      const line = buf.slice(0, idx).trim();
-      buf = buf.slice(idx + 1);
-      if (!line) continue;
-      let msg;
-      try {
-        msg = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      if (msg.type === "status" && msg.status) onStatus?.(msg.status);
-      else if (msg.type === "result") result = msg.data;
-      else if (msg.type === "error") throw new Error(msg.error || "Chat failed");
-      else if (msg.reply != null || Array.isArray(msg.actions)) result = msg;
-    }
-  }
-  const tail = buf.trim();
-  if (tail) {
+  const onAbort = () => {
     try {
-      const msg = JSON.parse(tail);
-      if (msg.type === "status" && msg.status) onStatus?.(msg.status);
-      else if (msg.type === "result") result = msg.data;
-      else if (msg.type === "error") throw new Error(msg.error || "Chat failed");
-      else if (msg.reply != null || Array.isArray(msg.actions)) result = msg;
-    } catch (err) {
-      if (err instanceof SyntaxError) {
-        /* trailing partial chunk */
-      } else {
-        throw err;
+      reader.cancel();
+    } catch {
+      /* ignore */
+    }
+  };
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+      throw abortError();
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
+  try {
+    const decoder = new TextDecoder();
+    let buf = "";
+    let result = null;
+    while (true) {
+      throwIfAborted(signal);
+      const { done, value } = await reader.read();
+      if (done) {
+        buf += decoder.decode();
+        break;
+      }
+      buf += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (msg.type === "status" && msg.status) onStatus?.(msg.status);
+        else if (msg.type === "result") result = msg.data;
+        else if (msg.type === "error") throw new Error(msg.error || "Chat failed");
+        else if (msg.reply != null || Array.isArray(msg.actions)) result = msg;
       }
     }
+    const tail = buf.trim();
+    if (tail) {
+      try {
+        const msg = JSON.parse(tail);
+        if (msg.type === "status" && msg.status) onStatus?.(msg.status);
+        else if (msg.type === "result") result = msg.data;
+        else if (msg.type === "error") throw new Error(msg.error || "Chat failed");
+        else if (msg.reply != null || Array.isArray(msg.actions)) result = msg;
+      } catch (err) {
+        if (err instanceof SyntaxError) {
+          /* trailing partial chunk */
+        } else {
+          throw err;
+        }
+      }
+    }
+    throwIfAborted(signal);
+    if (!result) throw new Error("Chat ended without a reply");
+    return result;
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
   }
-  if (!result) throw new Error("Chat ended without a reply");
-  return result;
 }

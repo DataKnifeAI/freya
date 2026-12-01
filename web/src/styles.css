@@ -723,6 +723,7 @@ textarea:focus { background: var(--chrome-field); border-bottom-color: var(--apr
   padding: 0.32rem 0.48rem; font-size: 0.72rem;
 }
 .composer-send { margin-left: 0; }
+.composer-send.composer-stop { opacity: 1; }
 .icon-spin { display: inline-flex; animation: spin 0.9s linear infinite; }
 .icon-missing {
   display: inline-flex;

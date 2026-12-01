@@ -3074,7 +3074,7 @@ export async function mockApi(path, opts = {}) {
         sessionNote,
         loras,
         model: agentModel,
-        automationMode: body.automationMode || "plan",
+        automationMode: body.automationMode || "auto",
       };
     }
 
@@ -3116,7 +3116,7 @@ export async function mockApi(path, opts = {}) {
         sessionNote,
         loras,
         model: agentModel,
-        automationMode: body.automationMode || "plan",
+        automationMode: body.automationMode || "auto",
       };
     }
 
