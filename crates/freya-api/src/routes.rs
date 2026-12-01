@@ -6858,7 +6858,10 @@ pub async fn civitai_model(
 ) -> ApiResult<Json<serde_json::Value>> {
     let allow_nsfw = state.config.read().await.alignment_prefs().allow_nsfw_local;
     let civ = state.civitai.read().await;
-    let detail = civ.get_model(id, allow_nsfw).await.map_err(ApiError::from)?;
+    let detail = civ
+        .get_model(id, allow_nsfw)
+        .await
+        .map_err(ApiError::from)?;
     Ok(civitai_detail_response(detail))
 }
 
