@@ -4,6 +4,7 @@
 mod auto_matrix;
 mod base_models;
 mod civitai;
+mod civitai_cache;
 mod config;
 mod disk;
 mod gallery;
