@@ -671,7 +671,13 @@ impl CivitaiClient {
             .context("civitai community images")?;
         let mut items = parse_community_images_limited(&v, version_id, allow_nsfw, limit as usize);
         items = dedupe_community_images(items);
-        self.fill_resource_ids(&mut items).await;
+        // Hash/version enrich is best-effort and yields when the shared gate is busy so
+        // the listing itself is not starved into "rate limit exceeds request deadline".
+        if self.gate.should_defer_background() {
+            debug!("civitai community images: skip resource fill (gate busy/backoff)");
+        } else {
+            self.fill_resource_ids(&mut items).await;
+        }
         let (next_cursor, next_page) = if items.is_empty() {
             (None, None)
         } else {
@@ -687,7 +693,12 @@ impl CivitaiClient {
     /// Fill Civitai version ids for generation resources that only named a hash,
     /// and names for version ids that arrived without one. A miss stays as a
     /// filename or hash — callers must not invent a download for those.
+    ///
+    /// Caps and sequential GETs keep this off the critical path for Cloudflare 1015.
     async fn fill_resource_ids(&self, images: &mut [CommunityImage]) {
+        /// Max distinct hash/version lookups per community page (was 24+24).
+        const FILL_CAP: usize = 4;
+
         let mut hashes = Vec::new();
         for image in images.iter() {
             for resource in &image.resources {
@@ -702,27 +713,22 @@ impl CivitaiClient {
                 }
             }
         }
-        hashes.truncate(24);
-        // Chunks of 2 keep fill_resource_ids under the shared gate concurrency cap.
-        for chunk in hashes.chunks(2) {
-            let pending = chunk.iter().cloned().map(|hash| {
-                let client = self.clone();
-                async move {
-                    let found = client.version_by_hash(&hash).await.ok();
-                    (hash, found)
-                }
-            });
-            for (hash, found) in futures::future::join_all(pending).await {
-                let Some(found) = found else {
-                    continue;
-                };
-                for image in images.iter_mut() {
-                    for resource in &mut image.resources {
-                        if resource.hash.as_deref() == Some(hash.as_str())
-                            && resource.model_version_id.is_none()
-                        {
-                            apply_resolved_version(resource, &found);
-                        }
+        hashes.truncate(FILL_CAP);
+        // Sequential — each lookup shares the global gate; parallelism starves listings.
+        for hash in hashes {
+            if self.gate.should_defer_background() {
+                debug!("civitai fill_resource_ids: stop hash fills (gate busy)");
+                break;
+            }
+            let Some(found) = self.version_by_hash(&hash).await.ok() else {
+                continue;
+            };
+            for image in images.iter_mut() {
+                for resource in &mut image.resources {
+                    if resource.hash.as_deref() == Some(hash.as_str())
+                        && resource.model_version_id.is_none()
+                    {
+                        apply_resolved_version(resource, &found);
                     }
                 }
             }
@@ -742,25 +748,19 @@ impl CivitaiClient {
                 }
             }
         }
-        version_ids.truncate(24);
-        for chunk in version_ids.chunks(2) {
-            let pending = chunk.iter().copied().map(|id| {
-                let client = self.clone();
-                async move {
-                    let found = client.version_by_id_brief(id).await.ok();
-                    (id, found)
-                }
-            });
-            for (id, found) in futures::future::join_all(pending).await {
-                let Some(found) = found else {
-                    continue;
-                };
-                for image in images.iter_mut() {
-                    for resource in &mut image.resources {
-                        if resource.model_version_id == Some(id) && resource.name.trim().is_empty()
-                        {
-                            apply_resolved_version(resource, &found);
-                        }
+        version_ids.truncate(FILL_CAP);
+        for id in version_ids {
+            if self.gate.should_defer_background() {
+                debug!("civitai fill_resource_ids: stop version fills (gate busy)");
+                break;
+            }
+            let Some(found) = self.version_by_id_brief(id).await.ok() else {
+                continue;
+            };
+            for image in images.iter_mut() {
+                for resource in &mut image.resources {
+                    if resource.model_version_id == Some(id) && resource.name.trim().is_empty() {
+                        apply_resolved_version(resource, &found);
                     }
                 }
             }
@@ -783,8 +783,11 @@ impl CivitaiClient {
 
     /// Public catalog first. Retry with the API key only when the public read
     /// is refused, so a 404 does not wait on a second call.
+    ///
+    /// Background fills use a short deadline so a dry token bucket fails soft
+    /// instead of holding the gate for a full interactive timeout.
     async fn catalog_json(&self, url: &str) -> Result<Value> {
-        let timeout = std::time::Duration::from_secs(8);
+        let timeout = std::time::Duration::from_secs(4);
         match self.get_public_json_timeout(url, timeout).await {
             Ok(v) => Ok(v),
             Err(err) if self.configured() && catalog_retry_with_key(&err) => {
