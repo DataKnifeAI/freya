@@ -130,7 +130,8 @@ impl AppState {
         if assign_secret(&mut cfg.civitai_api_key, secrets.civitai_api_key, from_disk) {
             let key = cfg.civitai_api_key.clone();
             let mut civ = self.civitai.write().await;
-            *civ = CivitaiClient::new(key);
+            // Keep the shared cache / rate-limit gate across key updates.
+            *civ = civ.with_api_key(key);
         }
         let _ = assign_secret(&mut cfg.hf_token, secrets.hf_token, from_disk);
         if let Some(url) = secrets.diffusion_worker_url {

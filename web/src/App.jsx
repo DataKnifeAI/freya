@@ -4022,6 +4022,8 @@ export default function App() {
   const localCheckpointsFpRef = useRef("");
   const downloadJobsFingerprintRef = useRef("");
   const enrichAttemptedRef = useRef(new Set());
+  /** Coalesce identical Freya→Civitai proxy GETs (detail + Favorites/Installed enrich). */
+  const civitaiJsonFlightRef = useRef(new Map());
   const enrichTimerRef = useRef(null);
   const lastSucceededJobIdsRef = useRef(new Set());
   const [civitaiItems, setCivitaiItems] = useState([]);
@@ -5139,15 +5141,15 @@ export default function App() {
         let data;
         if (civitaiId != null) {
           try {
-            data = await api(`/v1/civitai/models/${civitaiId}`);
+            data = await fetchCivitaiJson(`/v1/civitai/models/${civitaiId}`);
           } catch (err) {
             // Chat cards sometimes carry a version id where a model id belongs.
             if (versionId == null) throw err;
-            data = await api(`/v1/civitai/model-versions/${versionId}`);
+            data = await fetchCivitaiJson(`/v1/civitai/model-versions/${versionId}`);
           }
         } else {
           // Installed sidecars often have versionId but null modelId — resolve via version.
-          data = await api(`/v1/civitai/model-versions/${versionId}`);
+          data = await fetchCivitaiJson(`/v1/civitai/model-versions/${versionId}`);
         }
         // Accept nested { model, related } or a flat detail payload.
         const model = data.model || data;
@@ -6381,6 +6383,18 @@ export default function App() {
     }, 400);
   };
 
+  /** One in-flight Freya proxy GET per path — detail modal + enrich share the same promise. */
+  const fetchCivitaiJson = (path) => {
+    const flights = civitaiJsonFlightRef.current;
+    const existing = flights.get(path);
+    if (existing) return existing;
+    const pending = api(path).finally(() => {
+      if (flights.get(path) === pending) flights.delete(path);
+    });
+    flights.set(path, pending);
+    return pending;
+  };
+
   /** Fill missing Installed thumbs + filter metadata from Civitai model / model-versions. */
   const enrichInstalledThumbs = async (list) => {
     const need = (list || []).filter((a) => {
@@ -6392,7 +6406,8 @@ export default function App() {
     });
     if (!need.length) return;
     for (const a of need) enrichAttemptedRef.current.add(a.path);
-    const concurrency = Math.min(3, need.length);
+    // Keep UI fan-out low; freya-api also caps outbound Civitai concurrency.
+    const concurrency = Math.min(2, need.length);
     let cursor = 0;
     const worker = async () => {
       while (cursor < need.length) {
@@ -6400,9 +6415,9 @@ export default function App() {
         try {
           let data;
           if (asset.modelId != null && asset.modelId !== "") {
-            data = await api(`/v1/civitai/models/${asset.modelId}`);
+            data = await fetchCivitaiJson(`/v1/civitai/models/${asset.modelId}`);
           } else {
-            data = await api(`/v1/civitai/model-versions/${asset.versionId}`);
+            data = await fetchCivitaiJson(`/v1/civitai/model-versions/${asset.versionId}`);
           }
           const model = data?.model || data;
           if (!model) continue;
@@ -6474,7 +6489,7 @@ export default function App() {
       const versionId = f.versionId ?? f.modelVersionId;
       enrichAttemptedRef.current.add(`fav:${modelId ?? "v"}:${versionId ?? ""}`);
     }
-    const concurrency = Math.min(3, need.length);
+    const concurrency = Math.min(2, need.length);
     let cursor = 0;
     /** @type {{ fav: object, live: object }[]} */
     const merges = [];
@@ -6486,9 +6501,9 @@ export default function App() {
           const modelId = resolveCivitaiModelId(fav);
           const versionId = fav.versionId ?? fav.modelVersionId;
           if (modelId != null) {
-            data = await api(`/v1/civitai/models/${modelId}`);
+            data = await fetchCivitaiJson(`/v1/civitai/models/${modelId}`);
           } else {
-            data = await api(`/v1/civitai/model-versions/${versionId}`);
+            data = await fetchCivitaiJson(`/v1/civitai/model-versions/${versionId}`);
           }
           const model = data?.model || data;
           if (!model) continue;
@@ -8275,7 +8290,7 @@ export default function App() {
     const modelId = ctx.modelId || origin?.modelId;
     if (!base && modelId && settings?.civitaiConfigured) {
       try {
-        const data = await api(`/v1/civitai/models/${modelId}`);
+        const data = await fetchCivitaiJson(`/v1/civitai/models/${modelId}`);
         const model = data?.model || data;
         origin = mergeOrigin(
           originFromCard(model, {

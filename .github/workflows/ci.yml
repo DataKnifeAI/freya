@@ -30,8 +30,19 @@ jobs:
 
       - name: Install kube-score
         run: |
-          VERSION=$(curl -s https://api.github.com/repos/zegl/kube-score/releases/latest | grep tag_name | cut -d '"' -f 4 | tr -d 'v')
-          curl -L "https://github.com/zegl/kube-score/releases/download/v${VERSION}/kube-score_${VERSION}_linux_amd64.tar.gz" -o kube-score.tar.gz
+          # Pin a known release; GitHub API "latest" / CDN can flake (empty body, HTTP 618).
+          VERSION="${KUBE_SCORE_VERSION:-1.19.0}"
+          URL="https://github.com/zegl/kube-score/releases/download/v${VERSION}/kube-score_${VERSION}_linux_amd64.tar.gz"
+          for attempt in 1 2 3 4 5; do
+            if curl -fsSL --retry 2 --retry-delay 2 --connect-timeout 20 "$URL" -o kube-score.tar.gz \
+              && tar -tzf kube-score.tar.gz >/dev/null 2>&1; then
+              break
+            fi
+            echo "kube-score download attempt ${attempt} failed; retrying..."
+            rm -f kube-score.tar.gz
+            sleep $((attempt * 3))
+          done
+          tar -tzf kube-score.tar.gz
           tar -xzf kube-score.tar.gz
           sudo mv kube-score /usr/local/bin/
           kube-score version

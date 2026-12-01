@@ -145,6 +145,8 @@ pub fn asset_type_rank(model_type: &str) -> u8 {
 pub struct CivitaiClient {
     http: reqwest::Client,
     api_key: String,
+    /// Shared response cache + rate limit across clones / parallel enrich.
+    gate: crate::civitai_cache::SharedGate,
 }
 
 /// One page from `GET /api/v1/images`. The next cursor or page is Civitai's, not a local cap.
@@ -183,6 +185,16 @@ impl CivitaiClient {
         Self {
             http: reqwest::Client::new(),
             api_key: api_key.into(),
+            gate: crate::civitai_cache::shared_gate(),
+        }
+    }
+
+    /// Replace the API key while keeping the shared cache / rate-limit gate.
+    pub fn with_api_key(&self, api_key: impl Into<String>) -> Self {
+        Self {
+            http: self.http.clone(),
+            api_key: api_key.into(),
+            gate: self.gate.clone(),
         }
     }
 
@@ -531,20 +543,32 @@ impl CivitaiClient {
             "https://civitai.com/api/trpc/model.getById?input={}",
             urlencoding_lite(&input)
         );
-        let resp = self
-            .http
-            .get(&url)
-            .timeout(std::time::Duration::from_secs(8))
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .send()
+        let http = self.http.clone();
+        let api_key = self.api_key.clone();
+        let url_owned = url.clone();
+        let timeout = std::time::Duration::from_secs(8);
+        let deadline = std::time::Instant::now() + timeout;
+        let v = self
+            .gate
+            .get_json(&url, true, deadline, || {
+                let http = http.clone();
+                let api_key = api_key.clone();
+                let url_owned = url_owned.clone();
+                async move {
+                    let resp = http
+                        .get(&url_owned)
+                        .timeout(timeout)
+                        .header("Authorization", format!("Bearer {api_key}"))
+                        .send()
+                        .await
+                        .context("civitai recommended resources")?;
+                    let status = resp.status();
+                    let text = resp.text().await.unwrap_or_default();
+                    Ok((status, text))
+                }
+            })
             .await
             .context("civitai recommended resources")?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(anyhow!("civitai recommended resources: {status}"));
-        }
-        let v: Value = serde_json::from_str(&text).context("civitai recommended resources json")?;
         let versions = v
             .pointer("/result/data/json/modelVersions")
             .and_then(|x| x.as_array())
@@ -679,7 +703,8 @@ impl CivitaiClient {
             }
         }
         hashes.truncate(24);
-        for chunk in hashes.chunks(4) {
+        // Chunks of 2 keep fill_resource_ids under the shared gate concurrency cap.
+        for chunk in hashes.chunks(2) {
             let pending = chunk.iter().cloned().map(|hash| {
                 let client = self.clone();
                 async move {
@@ -718,7 +743,7 @@ impl CivitaiClient {
             }
         }
         version_ids.truncate(24);
-        for chunk in version_ids.chunks(4) {
+        for chunk in version_ids.chunks(2) {
             let pending = chunk.iter().copied().map(|id| {
                 let client = self.clone();
                 async move {
@@ -801,20 +826,29 @@ impl CivitaiClient {
     }
 
     async fn get_json_timeout(&self, url: &str, timeout: std::time::Duration) -> Result<Value> {
-        let resp = self
-            .http
-            .get(url)
-            .timeout(timeout)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .send()
+        let http = self.http.clone();
+        let api_key = self.api_key.clone();
+        let url_owned = url.to_string();
+        let deadline = std::time::Instant::now() + timeout;
+        self.gate
+            .get_json(url, true, deadline, || {
+                let http = http.clone();
+                let api_key = api_key.clone();
+                let url_owned = url_owned.clone();
+                async move {
+                    let resp = http
+                        .get(&url_owned)
+                        .timeout(timeout)
+                        .header("Authorization", format!("Bearer {api_key}"))
+                        .send()
+                        .await
+                        .context("civitai http")?;
+                    let status = resp.status();
+                    let text = resp.text().await.unwrap_or_default();
+                    Ok((status, text))
+                }
+            })
             .await
-            .context("civitai http")?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(anyhow!("civitai {status}: {text}"));
-        }
-        serde_json::from_str(&text).context("civitai json")
     }
 
     /// Public catalog read. Omits `Authorization` so an account browsing level cannot
@@ -829,20 +863,27 @@ impl CivitaiClient {
         url: &str,
         timeout: std::time::Duration,
     ) -> Result<Value> {
-        let resp = self
-            .http
-            .get(url)
-            .timeout(timeout)
-            .header("Accept", "application/json")
-            .send()
+        let http = self.http.clone();
+        let url_owned = url.to_string();
+        let deadline = std::time::Instant::now() + timeout;
+        self.gate
+            .get_json(url, false, deadline, || {
+                let http = http.clone();
+                let url_owned = url_owned.clone();
+                async move {
+                    let resp = http
+                        .get(&url_owned)
+                        .timeout(timeout)
+                        .header("Accept", "application/json")
+                        .send()
+                        .await
+                        .context("civitai http")?;
+                    let status = resp.status();
+                    let text = resp.text().await.unwrap_or_default();
+                    Ok((status, text))
+                }
+            })
             .await
-            .context("civitai http")?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(anyhow!("civitai {status}: {text}"));
-        }
-        serde_json::from_str(&text).context("civitai json")
     }
 }
 
