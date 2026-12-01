@@ -878,7 +878,14 @@ fn stamp_gen_args(args: &mut Value, message: &str) {
 fn parse_pin_scale_from_message(m: &str) -> Option<f64> {
     let words: Vec<&str> = m.split_whitespace().collect();
     let parse_num = |s: &str| -> Option<f64> {
-        s.trim_matches(|c: char| !c.is_ascii_digit() && c != '.')
+        // Strip punctuation so "0.7." / "0.7," from prose still parse.
+        let cleaned = s
+            .trim_matches(|c: char| !c.is_ascii_digit() && c != '.')
+            .trim_end_matches('.');
+        if cleaned.is_empty() {
+            return None;
+        }
+        cleaned
             .parse::<f64>()
             .ok()
             .filter(|v| (0.0..=2.0).contains(v))
@@ -8449,6 +8456,13 @@ mod route_footer_tests {
         assert_eq!(
             parse_pin_scale_from_message("pin the installed lora at 0.65"),
             Some(0.65)
+        );
+        // Live E2E prose often ends the clause with a period: "at weight 0.7. Trigger…"
+        assert_eq!(
+            parse_pin_scale_from_message(
+                "pin the installed LoRA for this session at weight 0.7. Trigger words if useful"
+            ),
+            Some(0.7)
         );
         assert_eq!(
             parse_pin_scale_from_message("pin the lora without a number"),
