@@ -5270,8 +5270,7 @@ async fn enrich_pin_card_from_installed(state: &AppState, mut card: Value) -> Va
             if a_file == file_hint {
                 return true;
             }
-            if file_hint.len() >= 8
-                && (a_name.contains(&file_hint) || a_file.contains(&file_hint))
+            if file_hint.len() >= 8 && (a_name.contains(&file_hint) || a_file.contains(&file_hint))
             {
                 return true;
             }
@@ -8474,7 +8473,10 @@ mod route_footer_tests {
             }),
             "pin turn must not plan generate, got {actions:?}"
         );
-        let pin = actions.iter().find(|a| a.action_type == "pin_lora").unwrap();
+        let pin = actions
+            .iter()
+            .find(|a| a.action_type == "pin_lora")
+            .unwrap();
         assert_eq!(pin.args.get("scale").and_then(|v| v.as_f64()), Some(0.7));
     }
 
