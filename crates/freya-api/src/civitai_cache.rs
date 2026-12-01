@@ -110,6 +110,12 @@ fn remaining(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
 }
 
+/// True when an in-flight error means the leader was cancelled, not a real upstream failure.
+fn is_leader_cancelled(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("cancelled") || lower.contains("canceled")
+}
+
 #[derive(Clone)]
 struct CacheEntry {
     value: Value,
@@ -178,10 +184,11 @@ impl Drop for InflightLeader {
         if self.finished {
             return;
         }
+        // Clear the slot only — do not broadcast an error. Coalesced waiters see
+        // `RecvError::Closed` when this sender drops and can become the new leader.
         if let Ok(mut guard) = self.inner.lock() {
             guard.inflight.remove(&self.key);
         }
-        let _ = self.tx.send(Err("civitai request cancelled".into()));
     }
 }
 
@@ -298,56 +305,76 @@ impl CivitaiGate {
         }
         match tokio::time::timeout(wait, rx.recv()).await {
             Ok(Ok(Ok(v))) => Ok(v),
-            Ok(Ok(Err(e))) => Err(anyhow!(e)),
-            Ok(Err(_)) | Err(_) => {
-                // Sender dropped / timed out — try to become leader or fail.
-                // Resolve next step without holding the mutex across await.
-                enum Next {
-                    Value(Value),
-                    Join(broadcast::Receiver<Result<Value, String>>),
-                    Lead(broadcast::Sender<Result<Value, String>>),
-                    Deadline,
+            // Real upstream failures from a finished leader stay fatal.
+            // Leader cancel clears the slot without a payload; Closed / lag /
+            // unexpected cancel strings all fall through to takeover below.
+            Ok(Ok(Err(e))) if !is_leader_cancelled(&e) => Err(anyhow!(e)),
+            Ok(Ok(Err(_))) | Ok(Err(_)) | Err(_) => {
+                self.take_over_inflight(url, key, class, deadline, do_fetch)
+                    .await
+            }
+        }
+    }
+
+    /// After a cancelled / dropped leader, claim the slot or join a new leader.
+    async fn take_over_inflight<F, Fut>(
+        &self,
+        url: &str,
+        key: &str,
+        class: CacheClass,
+        deadline: Instant,
+        do_fetch: F,
+    ) -> Result<Value>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(reqwest::StatusCode, String)>>,
+    {
+        // Loop (not recurse) so repeated cancels can hand off without boxing.
+        let mut do_fetch = Some(do_fetch);
+        loop {
+            enum Next {
+                Join(broadcast::Receiver<Result<Value, String>>),
+                Lead(broadcast::Sender<Result<Value, String>>),
+                Deadline,
+            }
+            let next = {
+                let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(entry) = guard.cache.get(key) {
+                    if entry.is_fresh() || entry.is_usable_stale() {
+                        return Ok(entry.value.clone());
+                    }
                 }
-                let next = {
-                    let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                    if let Some(entry) = guard.cache.get(key) {
-                        if entry.is_fresh() || entry.is_usable_stale() {
-                            Next::Value(entry.value.clone())
-                        } else if remaining(deadline).is_zero() {
-                            Next::Deadline
-                        } else if let Some(existing) = guard.inflight.get(key) {
-                            Next::Join(existing.subscribe())
-                        } else {
-                            let (tx2, _) = broadcast::channel(1);
-                            guard.inflight.insert(key.to_string(), tx2.clone());
-                            Next::Lead(tx2)
-                        }
-                    } else if remaining(deadline).is_zero() {
-                        Next::Deadline
-                    } else if let Some(existing) = guard.inflight.get(key) {
-                        Next::Join(existing.subscribe())
-                    } else {
-                        let (tx2, _) = broadcast::channel(1);
-                        guard.inflight.insert(key.to_string(), tx2.clone());
-                        Next::Lead(tx2)
+                if remaining(deadline).is_zero() {
+                    Next::Deadline
+                } else if let Some(existing) = guard.inflight.get(key) {
+                    Next::Join(existing.subscribe())
+                } else {
+                    let (tx2, _) = broadcast::channel(1);
+                    guard.inflight.insert(key.to_string(), tx2.clone());
+                    Next::Lead(tx2)
+                }
+            };
+            match next {
+                Next::Deadline => return self.deadline_exhausted(key, url),
+                Next::Join(mut rx2) => {
+                    let wait = remaining(deadline);
+                    if wait.is_zero() {
+                        return self.deadline_exhausted(key, url);
                     }
-                };
-                match next {
-                    Next::Value(v) => Ok(v),
-                    Next::Deadline => self.deadline_exhausted(key, url),
-                    Next::Join(mut rx2) => {
-                        let wait = remaining(deadline);
-                        match tokio::time::timeout(wait, rx2.recv()).await {
-                            Ok(Ok(Ok(v))) => Ok(v),
-                            Ok(Ok(Err(e))) => Err(anyhow!(e)),
-                            Ok(Err(_)) => Err(anyhow!("civitai in-flight dropped")),
-                            Err(_) => self.deadline_exhausted(key, url),
-                        }
+                    match tokio::time::timeout(wait, rx2.recv()).await {
+                        Ok(Ok(Ok(v))) => return Ok(v),
+                        Ok(Ok(Err(e))) if !is_leader_cancelled(&e) => return Err(anyhow!(e)),
+                        // Cancelled / closed / timed out — try again.
+                        _ => continue,
                     }
-                    Next::Lead(tx2) => {
-                        self.leader_fetch(key, url, class, deadline, tx2, do_fetch)
-                            .await
-                    }
+                }
+                Next::Lead(tx2) => {
+                    let fetch = do_fetch
+                        .take()
+                        .ok_or_else(|| anyhow!("civitai takeover exhausted fetch closure"))?;
+                    return self
+                        .leader_fetch(key, url, class, deadline, tx2, fetch)
+                        .await;
                 }
             }
         }
@@ -774,6 +801,65 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(v["id"], 99);
+    }
+
+    #[tokio::test]
+    async fn cancelled_leader_lets_waiter_take_over() {
+        let gate = Arc::new(CivitaiGate::new());
+        let url = "https://civitai.com/api/v1/models/55";
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let gate_leader = gate.clone();
+        let hits_leader = hits.clone();
+        let leader = tokio::spawn(async move {
+            gate_leader
+                .get_json(url, true, deadline, || {
+                    let hits = hits_leader.clone();
+                    async move {
+                        hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        Ok((StatusCode::OK, r#"{"id":0}"#.to_string()))
+                    }
+                })
+                .await
+        });
+
+        for _ in 0..50 {
+            if gate.inflight_contains(url, true) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(gate.inflight_contains(url, true));
+
+        // Join while the slow leader is still in flight.
+        let gate_waiter = gate.clone();
+        let hits_waiter = hits.clone();
+        let waiter = tokio::spawn(async move {
+            gate_waiter
+                .get_json(url, true, deadline, || {
+                    let hits = hits_waiter.clone();
+                    async move {
+                        hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok((StatusCode::OK, r#"{"id":55}"#.to_string()))
+                    }
+                })
+                .await
+        });
+
+        // Give the waiter time to subscribe, then abort the leader.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        leader.abort();
+        let _ = leader.await;
+
+        let v = waiter.await.unwrap().expect("waiter should take over");
+        assert_eq!(v["id"], 55);
+        // Leader started one upstream attempt; waiter became leader and fetched once.
+        assert!(
+            hits.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "expected cancelled leader + waiter takeover fetches"
+        );
     }
 
     #[tokio::test]
