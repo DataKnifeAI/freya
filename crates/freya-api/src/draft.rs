@@ -445,7 +445,7 @@ pub fn looks_like_asset_tool_intent(message: &str) -> bool {
         || m.contains("download the")
         || m.contains("install it")
         || m.contains("download it");
-    if installish
+    installish
         && (m.contains("lora")
             || m.contains("locon")
             || m.contains("lycoris")
@@ -454,10 +454,6 @@ pub fn looks_like_asset_tool_intent(message: &str) -> bool {
             || m.contains("civitai")
             || m.contains("adapter")
             || m.contains("model"))
-    {
-        return true;
-    }
-    false
 }
 
 /// Classify readiness for this turn.
