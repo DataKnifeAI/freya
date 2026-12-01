@@ -305,6 +305,27 @@ fn is_short_subject(message: &str) -> bool {
     words <= 6 && matches!(router::direct_media_ask(t), DirectMedia::None)
 }
 
+/// True when an Interview turn after a finished image should replace the draft
+/// (new short subject or incomplete “help me make …” ask) — not guidance or acks.
+fn looks_like_fresh_subject(message: &str) -> bool {
+    let msg = message.trim();
+    if msg.is_empty() || is_ready_confirm(msg) || looks_like_delta(msg) {
+        return false;
+    }
+    if router::message_is_chat_not_media(msg) {
+        return false;
+    }
+    let lower = msg.to_ascii_lowercase();
+    if lower.starts_with("help me ")
+        || lower.starts_with("help us ")
+        || lower.starts_with("i want help")
+        || lower.starts_with("can you help")
+    {
+        return true;
+    }
+    is_short_subject(msg)
+}
+
 fn media_ask_is_render(ask: DirectMedia) -> bool {
     !matches!(ask, DirectMedia::None)
 }
@@ -576,12 +597,17 @@ pub fn apply_message(draft: &GenerateDraft, message: &str, flow: Flow) -> Genera
 
     match flow {
         Flow::Interview => {
-            // After a finished image, any new interview ask starts a fresh draft
-            // (short subjects and longer "help me make …" alike).
-            let fresh_after_image = draft.has_last_artifact()
+            // After a finished image, only a genuine new subject / “help me make …”
+            // ask replaces the assembled scene. Guidance and bare acks leave it alone.
+            let after_finished_image = draft.has_last_artifact()
                 && draft.status != "interviewing"
-                && draft.status != "ready"
-                && !looks_like_delta(msg);
+                && draft.status != "ready";
+            if after_finished_image
+                && (is_ready_confirm(msg) || router::message_is_chat_not_media(msg))
+            {
+                return out;
+            }
+            let fresh_after_image = after_finished_image && looks_like_fresh_subject(msg);
             if fresh_after_image || out.prompt.trim().is_empty() {
                 out.prompt = msg.to_string();
                 out.interview.pending = default_pending_topics(msg);
@@ -593,6 +619,7 @@ pub fn apply_message(draft: &GenerateDraft, message: &str, flow: Flow) -> Genera
                 && msg.split_whitespace().count() >= 2
                 && msg.split_whitespace().count() <= 24
                 && !router::message_is_chat_not_media(msg)
+                && !is_ready_confirm(msg)
             {
                 out.prompt = format!("{}, {}", out.prompt.trim_end_matches('.'), msg);
                 if out.interview.pending.is_empty() && !out.has_scene() {
@@ -872,9 +899,11 @@ mod tests {
 
     #[test]
     fn interview_answer_merges_into_prompt() {
-        let mut d = GenerateDraft::default();
-        d.status = "interviewing".into();
-        d.prompt = "pixel slime".into();
+        let d = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "pixel slime".into(),
+            ..Default::default()
+        };
         let next = apply_message(
             &d,
             "forest clearing, cute front-view game sprite, bright colors",
@@ -923,20 +952,24 @@ mod tests {
 
     #[test]
     fn iterate_when_prior_and_delta() {
-        let mut d = GenerateDraft::default();
-        d.prompt = "a pixel slime in a forest".into();
-        d.last_artifact_id = Some("abc".into());
-        d.status = "idle".into();
+        let d = GenerateDraft {
+            prompt: "a pixel slime in a forest".into(),
+            last_artifact_id: Some("abc".into()),
+            status: "idle".into(),
+            ..Default::default()
+        };
         assert_eq!(classify("make it night", &d), Flow::Iterate);
         assert_eq!(classify("same settings", &d), Flow::Iterate);
     }
 
     #[test]
     fn ok_after_generate_does_not_retrigger() {
-        let mut d = GenerateDraft::default();
-        d.prompt = "a pixel slime in a forest".into();
-        d.last_artifact_id = Some("abc".into());
-        d.status = "idle".into();
+        let d = GenerateDraft {
+            prompt: "a pixel slime in a forest".into(),
+            last_artifact_id: Some("abc".into()),
+            status: "idle".into(),
+            ..Default::default()
+        };
         assert!(!d.is_ready_status());
         assert_ne!(classify("ok", &d), Flow::Generate);
         assert_ne!(classify("yes", &d), Flow::Generate);
@@ -955,10 +988,12 @@ mod tests {
 
     #[test]
     fn help_me_after_image_replaces_prompt() {
-        let mut d = GenerateDraft::default();
-        d.prompt = "a pixel slime in a forest".into();
-        d.last_artifact_id = Some("abc".into());
-        d.status = "idle".into();
+        let d = GenerateDraft {
+            prompt: "a pixel slime in a forest".into(),
+            last_artifact_id: Some("abc".into()),
+            status: "idle".into(),
+            ..Default::default()
+        };
         let msg = "help me make a pixel game asset slime character";
         let next = apply_message(&d, msg, Flow::Interview);
         assert_eq!(next.prompt, msg);
@@ -967,21 +1002,52 @@ mod tests {
     }
 
     #[test]
+    fn guidance_after_image_preserves_prompt() {
+        let d = GenerateDraft {
+            prompt: "a pixel slime in a forest".into(),
+            last_artifact_id: Some("abc".into()),
+            status: "idle".into(),
+            ..Default::default()
+        };
+        let next = apply_message(&d, "how should I improve this?", Flow::Interview);
+        assert_eq!(next.prompt, "a pixel slime in a forest");
+        assert_eq!(next.status, "idle");
+    }
+
+    #[test]
+    fn interview_ack_after_image_preserves_prompt() {
+        let d = GenerateDraft {
+            prompt: "a pixel slime in a forest".into(),
+            last_artifact_id: Some("abc".into()),
+            status: "idle".into(),
+            ..Default::default()
+        };
+        // Even if routed as Interview (e.g. mock), bare ack must not wipe the scene.
+        let next = apply_message(&d, "ok", Flow::Interview);
+        assert_eq!(next.prompt, "a pixel slime in a forest");
+        assert_eq!(next.status, "idle");
+    }
+
+    #[test]
     fn motion_modality_preserved_on_generate_anyway() {
-        let mut d = GenerateDraft::default();
-        d.modality = "gif".into();
-        d.prompt = "a cat waving".into();
-        d.status = "ready".into();
+        let d = GenerateDraft {
+            modality: "gif".into(),
+            prompt: "a cat waving".into(),
+            status: "ready".into(),
+            ..Default::default()
+        };
         let next = apply_message(&d, "just generate", Flow::Generate);
         assert_eq!(next.modality, "gif");
     }
 
     #[test]
     fn still_ask_overrides_gif_modality() {
-        let mut d = GenerateDraft::default();
-        d.modality = "gif".into();
-        d.prompt = "a cat waving".into();
-        d.status = "idle".into();
+        let d = GenerateDraft {
+            modality: "gif".into(),
+            prompt: "a cat waving".into(),
+            status: "idle".into(),
+            ..Default::default()
+        };
         let next = apply_message(
             &d,
             "draw me a winged warrior by a canyon waterfall",
@@ -992,19 +1058,23 @@ mod tests {
 
     #[test]
     fn ready_confirm_generates_when_explicitly_ready() {
-        let mut d = GenerateDraft::default();
-        d.prompt = "a pixel slime in a forest clearing, bright lighting".into();
-        d.status = "ready".into();
+        let d = GenerateDraft {
+            prompt: "a pixel slime in a forest clearing, bright lighting".into(),
+            status: "ready".into(),
+            ..Default::default()
+        };
         assert!(d.is_ready_status());
         assert_eq!(classify("go", &d), Flow::Generate);
     }
 
     #[test]
     fn iterate_delta_not_appended_twice() {
-        let mut d = GenerateDraft::default();
-        d.prompt = "a pixel slime".into();
-        d.last_artifact_id = Some("abc".into());
-        d.status = "idle".into();
+        let d = GenerateDraft {
+            prompt: "a pixel slime".into(),
+            last_artifact_id: Some("abc".into()),
+            status: "idle".into(),
+            ..Default::default()
+        };
         let once = apply_message(&d, "make it night", Flow::Iterate);
         assert_eq!(once.prompt.matches("make it night").count(), 1);
         let twice = apply_message(&once, "make it night", Flow::Iterate);
@@ -1013,10 +1083,12 @@ mod tests {
 
     #[test]
     fn new_subject_after_image_starts_fresh() {
-        let mut d = GenerateDraft::default();
-        d.prompt = "a pixel slime in a forest".into();
-        d.last_artifact_id = Some("abc".into());
-        d.status = "idle".into();
+        let d = GenerateDraft {
+            prompt: "a pixel slime in a forest".into(),
+            last_artifact_id: Some("abc".into()),
+            status: "idle".into(),
+            ..Default::default()
+        };
         let next = apply_message(&d, "Frankie Foster", Flow::Interview);
         assert_eq!(next.prompt, "Frankie Foster");
         assert_eq!(next.status, "interviewing");
@@ -1051,9 +1123,14 @@ mod tests {
 
     #[test]
     fn draft_to_args_image() {
-        let mut d = GenerateDraft::default();
-        d.prompt = "pixel hero idle".into();
-        d.meta.steps = Some(28);
+        let d = GenerateDraft {
+            prompt: "pixel hero idle".into(),
+            meta: DraftMeta {
+                steps: Some(28),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         let (ty, args) = draft_to_generate_args(&d, "go");
         assert_eq!(ty, "generate_image");
         assert_eq!(args["prompt"], "pixel hero idle");

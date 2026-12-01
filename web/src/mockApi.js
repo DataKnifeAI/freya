@@ -1680,15 +1680,39 @@ function applyMockDraft(draft, message, flow) {
     next.modality = mediaAsk === "series" ? "series" : mediaAsk;
   }
   if (flow === "interview") {
-    const freshAfterImage =
+    const afterFinishedImage =
       Boolean(next.lastArtifactId) &&
       next.status !== "interviewing" &&
-      next.status !== "ready" &&
-      !looksLikeDelta(msg);
+      next.status !== "ready";
+    const readyConfirm = /^(go|yes|ok|okay|y|do it|generate|run it|confirm)$/i.test(msg);
+    // Guidance / bare ack after an image: leave the assembled scene alone.
+    if (afterFinishedImage && (readyConfirm || messageIsChatNotMedia(msg))) {
+      return next;
+    }
+    const lower = msg.toLowerCase();
+    const helpMeAsk =
+      lower.startsWith("help me ") ||
+      lower.startsWith("help us ") ||
+      lower.startsWith("i want help") ||
+      lower.startsWith("can you help");
+    const shortSubject =
+      !looksLikeSceneBrief(msg) &&
+      !looksLikeDelta(msg) &&
+      msg.split(/\s+/).filter(Boolean).length <= 6 &&
+      directMediaAsk(msg) === "none";
+    const freshAfterImage =
+      afterFinishedImage &&
+      !looksLikeDelta(msg) &&
+      !messageIsChatNotMedia(msg) &&
+      (helpMeAsk || shortSubject);
     if (freshAfterImage || !next.prompt.trim()) {
       next.prompt = msg;
       next.interview = { answered: [], pending: ["setting", "mood"], notes: null };
-    } else if (msg.split(/\s+/).length <= 24 && !messageIsChatNotMedia(msg)) {
+    } else if (
+      msg.split(/\s+/).filter(Boolean).length <= 24 &&
+      !messageIsChatNotMedia(msg) &&
+      !readyConfirm
+    ) {
       next.prompt = `${next.prompt.replace(/\.$/, "")}, ${msg}`;
     }
     next.status = "interviewing";
