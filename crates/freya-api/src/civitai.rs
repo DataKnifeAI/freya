@@ -1918,6 +1918,22 @@ fn catalog_retry_with_key(err: &anyhow::Error) -> bool {
     !(msg.contains("civitai 404") || msg.contains("civitai 400"))
 }
 
+/// True when a Civitai resolve/install error means the model or version is gone.
+///
+/// Matches upstream `404` bodies (`Model not found`) and Freya's own
+/// `civitai model version N: not found` messages so the UI can show a red `!`
+/// instead of a raw toast.
+pub fn is_civitai_model_missing(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("model not found") {
+        return true;
+    }
+    if lower.contains("civitai 404") {
+        return true;
+    }
+    lower.contains("civitai model version") && lower.contains("not found")
+}
+
 struct ResolvedVersion {
     version_id: i64,
     model_id: Option<i64>,
@@ -2419,6 +2435,18 @@ fn urlencoding_lite(s: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn detects_civitai_model_missing_messages() {
+        assert!(is_civitai_model_missing(
+            r#"civitai get model version: civitai 404 Not Found: {"error":"Model not found"}"#
+        ));
+        assert!(is_civitai_model_missing("civitai model version 1514920: not found"));
+        assert!(!is_civitai_model_missing(
+            "civitai 429: rate limited (no stale cache). Retry after backoff."
+        ));
+        assert!(!is_civitai_model_missing("already installed at loras/x.safetensors"));
+    }
 
     #[test]
     fn community_images_dedupe_id_and_canonical_url() {

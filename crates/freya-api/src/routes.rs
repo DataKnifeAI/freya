@@ -1791,12 +1791,7 @@ fn action_ok(ty: &str, args: &Value, result: Value) -> Value {
 }
 
 fn api_err_msg(e: ApiError) -> String {
-    match e {
-        ApiError::Msg(m) => m,
-        ApiError::Unauthorized(m) | ApiError::Unavailable(m) => m,
-        ApiError::NoWorker => "No diffusion worker configured".into(),
-        ApiError::NotFound => "not found".into(),
-    }
+    e.into_message()
 }
 
 /// Refuse args whose names look like credentials. Values are never echoed.
@@ -2025,12 +2020,7 @@ async fn execute_chat_action(
                     "result": result
                 }),
                 Err(e) => {
-                    let msg = match e {
-                        ApiError::Msg(m) => m,
-                        ApiError::Unauthorized(m) | ApiError::Unavailable(m) => m,
-                        ApiError::NoWorker => "No diffusion worker configured".into(),
-                        ApiError::NotFound => "not found".into(),
-                    };
+                    let msg = e.into_message();
                     json!({
                         "type": ty,
                         "status": "error",
@@ -2083,12 +2073,7 @@ async fn execute_chat_action(
                     "result": result
                 }),
                 Err(e) => {
-                    let msg = match e {
-                        ApiError::Msg(m) => m,
-                        ApiError::Unauthorized(m) | ApiError::Unavailable(m) => m,
-                        ApiError::NoWorker => "No diffusion worker configured".into(),
-                        ApiError::NotFound => "not found".into(),
-                    };
+                    let msg = e.into_message();
                     json!({
                         "type": ty,
                         "status": "error",
@@ -2162,12 +2147,7 @@ async fn execute_chat_action(
                 match run_generate(state, req).await {
                     Ok(r) => results.push(r),
                     Err(e) => {
-                        let msg = match e {
-                            ApiError::Msg(m) => m,
-                            ApiError::Unauthorized(m) | ApiError::Unavailable(m) => m,
-                            ApiError::NoWorker => "No diffusion worker configured".into(),
-                            ApiError::NotFound => "not found".into(),
-                        };
+                        let msg = e.into_message();
                         results.push(json!({ "error": msg, "prompt": p }));
                     }
                 }
@@ -2259,21 +2239,34 @@ async fn execute_chat_action(
                     "result": v
                 }),
                 Err(e) => {
-                    let msg = match e {
-                        ApiError::Msg(m) => m,
-                        ApiError::Unauthorized(m) | ApiError::Unavailable(m) => m,
+                    let msg = match &e {
                         ApiError::NoWorker => {
                             "LoRA install needs a diffusion worker — set the worker URL in Settings"
                                 .into()
                         }
-                        ApiError::NotFound => "not found".into(),
+                        other => other.message_string(),
                     };
-                    json!({
+                    let mut out = json!({
                         "type": ty,
                         "status": "error",
                         "args": action.args,
                         "error": msg
-                    })
+                    });
+                    if let ApiError::CivitaiMissing {
+                        version_id,
+                        model_id,
+                        ..
+                    } = e
+                    {
+                        out["code"] = json!("civitai_model_not_found");
+                        if let Some(v) = version_id {
+                            out["versionId"] = json!(v);
+                        }
+                        if let Some(m) = model_id {
+                            out["modelId"] = json!(m);
+                        }
+                    }
+                    out
                 }
             }
         }
@@ -2572,12 +2565,7 @@ async fn execute_chat_action(
                 "result": v
             }),
             Err(e) => {
-                let msg = match e {
-                    ApiError::Msg(m) => m,
-                    ApiError::Unauthorized(m) | ApiError::Unavailable(m) => m,
-                    ApiError::NoWorker => "No diffusion worker configured".into(),
-                    ApiError::NotFound => "not found".into(),
-                };
+                let msg = e.into_message();
                 json!({
                     "type": ty,
                     "status": "error",
@@ -2692,12 +2680,7 @@ async fn execute_chat_action(
                 "result": v
             }),
             Err(e) => {
-                let msg = match e {
-                    ApiError::Msg(m) => m,
-                    ApiError::Unauthorized(m) | ApiError::Unavailable(m) => m,
-                    ApiError::NoWorker => "No diffusion worker configured".into(),
-                    ApiError::NotFound => "not found".into(),
-                };
+                let msg = e.into_message();
                 json!({
                     "type": ty,
                     "status": "error",
@@ -3253,7 +3236,7 @@ async fn civitai_install_inner(
         let resolved = civ
             .resolve_model_download(model_id)
             .await
-            .map_err(ApiError::from)?;
+            .map_err(|e| ApiError::from_civitai_resolve(e, None, Some(model_id)))?;
         req.version_id = Some(resolved.version_id);
         req.download_url = resolved.download_url;
         if req.file_id.is_none() {
@@ -3274,7 +3257,9 @@ async fn civitai_install_inner(
         let resolved = civ
             .resolve_version_download(version_id, req.file_id, req.file_hash.as_deref())
             .await
-            .map_err(ApiError::from)?;
+            .map_err(|e| {
+                ApiError::from_civitai_resolve(e, Some(version_id), req.model_id)
+            })?;
         req.download_url = resolved.download_url;
         if req.version_id.is_none() {
             req.version_id = Some(resolved.version_id);
@@ -6878,7 +6863,7 @@ pub async fn civitai_model(
     let detail = civ
         .get_model(id, allow_nsfw)
         .await
-        .map_err(ApiError::from)?;
+        .map_err(|e| ApiError::from_civitai_resolve(e, None, Some(id)))?;
     Ok(civitai_detail_response(detail))
 }
 
@@ -6892,7 +6877,7 @@ pub async fn civitai_model_version(
     let detail = civ
         .get_model_by_version(version_id, allow_nsfw)
         .await
-        .map_err(ApiError::from)?;
+        .map_err(|e| ApiError::from_civitai_resolve(e, Some(version_id), None))?;
     Ok(civitai_detail_response(detail))
 }
 
@@ -7837,12 +7822,67 @@ pub enum ApiError {
     Unavailable(String),
     NotFound,
     NoWorker,
+    /// Civitai model/version is gone — UI shows a red `!` for that dependency.
+    CivitaiMissing {
+        message: String,
+        version_id: Option<i64>,
+        model_id: Option<i64>,
+    },
+}
+
+impl ApiError {
+    fn message_string(&self) -> String {
+        match self {
+            ApiError::Msg(m) => m.clone(),
+            ApiError::Unauthorized(m) | ApiError::Unavailable(m) => m.clone(),
+            ApiError::NoWorker => "No diffusion worker configured".into(),
+            ApiError::NotFound => "not found".into(),
+            ApiError::CivitaiMissing { message, .. } => message.clone(),
+        }
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            ApiError::Msg(m) => m,
+            ApiError::Unauthorized(m) | ApiError::Unavailable(m) => m,
+            ApiError::NoWorker => "No diffusion worker configured".into(),
+            ApiError::NotFound => "not found".into(),
+            ApiError::CivitaiMissing { message, .. } => message,
+        }
+    }
+
+    /// Map a Civitai resolve failure to a structured missing error when upstream 404'd.
+    fn from_civitai_resolve(
+        err: anyhow::Error,
+        version_id: Option<i64>,
+        model_id: Option<i64>,
+    ) -> Self {
+        let msg = format!("{err:#}");
+        if crate::civitai::is_civitai_model_missing(&msg) {
+            ApiError::CivitaiMissing {
+                message: "Model not found on Civitai — this dependency cannot be resolved".into(),
+                version_id,
+                model_id,
+            }
+        } else {
+            ApiError::Msg(msg)
+        }
+    }
 }
 
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
         // Include the cause chain (e.g. "civitai search: civitai 400: …") for operators.
-        ApiError::Msg(format!("{e:#}"))
+        let msg = format!("{e:#}");
+        if crate::civitai::is_civitai_model_missing(&msg) {
+            ApiError::CivitaiMissing {
+                message: "Model not found on Civitai — this dependency cannot be resolved".into(),
+                version_id: None,
+                model_id: None,
+            }
+        } else {
+            ApiError::Msg(msg)
+        }
     }
 }
 
@@ -7854,24 +7894,59 @@ impl From<std::io::Error> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (code, msg) = match self {
-            ApiError::NotFound => (StatusCode::NOT_FOUND, "not found".into()),
-            ApiError::NoWorker => (
-                StatusCode::BAD_REQUEST,
-                "No diffusion worker configured — set worker URL or deploy FreyaDiffusionWorker"
-                    .into(),
-            ),
-            ApiError::Unauthorized(m) => (StatusCode::UNAUTHORIZED, m),
-            ApiError::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, m),
-            ApiError::Msg(m) => (StatusCode::BAD_REQUEST, m),
-        };
-        (code, Json(json!({ "error": msg }))).into_response()
+        match self {
+            ApiError::CivitaiMissing {
+                message,
+                version_id,
+                model_id,
+            } => {
+                let mut body = json!({
+                    "error": message,
+                    "code": "civitai_model_not_found",
+                });
+                if let Some(v) = version_id {
+                    body["versionId"] = json!(v);
+                }
+                if let Some(m) = model_id {
+                    body["modelId"] = json!(m);
+                }
+                (StatusCode::NOT_FOUND, Json(body)).into_response()
+            }
+            other => {
+                let (code, msg) = match other {
+                    ApiError::NotFound => (StatusCode::NOT_FOUND, "not found".into()),
+                    ApiError::NoWorker => (
+                        StatusCode::BAD_REQUEST,
+                        "No diffusion worker configured — set worker URL or deploy FreyaDiffusionWorker"
+                            .into(),
+                    ),
+                    ApiError::Unauthorized(m) => (StatusCode::UNAUTHORIZED, m),
+                    ApiError::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, m),
+                    ApiError::Msg(m) => (StatusCode::BAD_REQUEST, m),
+                    ApiError::CivitaiMissing { .. } => unreachable!(),
+                };
+                (code, Json(json!({ "error": msg }))).into_response()
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod route_footer_tests {
     use super::*;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    #[test]
+    fn civitai_missing_error_is_structured_404() {
+        let resp = ApiError::CivitaiMissing {
+            message: "Model not found on Civitai — this dependency cannot be resolved".into(),
+            version_id: Some(1_514_920),
+            model_id: None,
+        }
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
 
     fn decision(modality: crate::router::Modality) -> crate::router::RouteDecision {
         crate::router::RouteDecision {
