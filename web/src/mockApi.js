@@ -2392,7 +2392,7 @@ export async function mockApi(path, opts = {}) {
       {
         id: 11,
         postId: 22,
-        prompt: "1girl, red hair, smile, hairclip, ponytail",
+        prompt: "1girl, red hair, smile, hairclip, ponytail, detailed eyes, soft lighting, studio portrait, looking at viewer, elegant outfit, intricate background, sharp focus, high detail, masterpiece, best quality, cinematic composition, depth of field, natural skin, warm tones, gentle expression",
         negativePrompt: "lowres, blurry",
         sampler: "Euler a",
         steps: 28,
@@ -2400,7 +2400,7 @@ export async function mockApi(path, opts = {}) {
         seed: 1234,
         clipSkip: 2,
         size: "832x1216",
-        url: "",
+        url: "/mock-community-portrait.png",
         mediaType: "image",
         username: "harbor-artist",
         nsfw: false,

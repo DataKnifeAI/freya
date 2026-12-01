@@ -1308,27 +1308,9 @@ html.chat-busy, html.chat-busy * { cursor: none !important; }
   flex-direction: column;
   overflow: hidden;
 }
-.community-image-modal .civitai-modal-gallery {
-  flex: 1 1 auto;
-  min-height: 0;
-  display: grid;
-  place-items: center;
-  overflow: auto;
-}
-.community-image-modal .civitai-modal-gallery > img,
-.community-image-modal .civitai-modal-gallery > video {
-  max-width: 100%;
-  max-height: min(60vh, 100%);
-  width: auto;
-  height: auto;
-  object-fit: contain;
-}
-.community-image-modal .civitai-modal-body {
-  overflow: auto;
-  max-height: 28%;
-}
 .community-image-modal .civitai-modal-head h3 { margin: 0; }
-.community-image-modal .civitai-modal-head .agent-gallery-actions {
+.community-image-modal .civitai-modal-head .agent-gallery-actions,
+.civitai-asset-modal .civitai-modal-head .agent-gallery-actions {
   margin-left: auto; justify-content: flex-end;
 }
 .civitai-asset-modal .civitai-modal-head {
@@ -1336,10 +1318,7 @@ html.chat-busy, html.chat-busy * { cursor: none !important; }
   flex-wrap: wrap;
   flex: none;
 }
-.civitai-asset-modal .civitai-modal-head .agent-gallery-actions {
-  margin-left: auto; justify-content: flex-end;
-}
-/* Asset detail: image left (no scroll), details right (only scrollbar). */
+/* Shared detail layout: image left (fit, no scroll), details right (only scrollbar). */
 .civitai-asset-modal-main {
   flex: 1 1 auto;
   min-height: 0;
