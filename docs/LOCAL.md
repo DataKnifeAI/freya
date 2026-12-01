@@ -142,9 +142,9 @@ In the UI, session automation modes:
 
 | Mode | Behavior |
 |------|----------|
-| **Plan** | Steps, Civitai query, LoRAs, batch prompts only — no generate/install |
-| **Auto** | Runs the plan; pauses on ambiguous / high-impact choices |
-| **YOLO** | Full auto — search, install when a worker is set, else generate via OpenRouter |
+| **Plan** | Proposes generate/install until Confirm; still interviews when the draft is incomplete |
+| **Auto** | Interviews when incomplete; runs when ready; pauses on ambiguous multi-install |
+| **YOLO** | Same draft judgment as Auto (interview when incomplete); when ready, runs installs/generates freely (no Confirm, no multi-install pause) |
 
 Worker is optional: cloud generate uses OpenRouter; LoRA install needs `FREYA_DIFFUSION_WORKER_URL` + Civitai.
 

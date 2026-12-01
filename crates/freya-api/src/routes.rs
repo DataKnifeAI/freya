@@ -4756,7 +4756,9 @@ async fn chat_run(
             }
         }
     } else {
-        // YOLO, or confirm, or no side effects in plan with only discovery
+        // YOLO (or confirm / discovery-only): execute side effects freely.
+        // Draft classify + interview guards above are mode-agnostic — YOLO still
+        // interviews when incomplete; once planned, it does not pause on multi-install.
         for a in &planned {
             if mode == "plan" && !req.confirm && is_side_effect_action(&a.action_type) {
                 action_results.push(json!({
