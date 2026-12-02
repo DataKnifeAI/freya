@@ -86,20 +86,23 @@ COMPOSE_GPU_FILE ?= deploy/compose/compose.gpu.yaml
 COMPOSE_ENV ?= deploy/compose/.env
 COMPOSE := docker compose -f $(COMPOSE_FILE) --env-file $(COMPOSE_ENV)
 
-compose-up: ## Single-system Freya via Compose (api+web+worker)
+compose-up: ## Single-system Freya via Compose (api+web+worker; pulls Harbor pins)
 	@test -f $(COMPOSE_ENV) || (echo "Copy deploy/compose/.env.example → $(COMPOSE_ENV) and set keys"; exit 1)
-	$(COMPOSE) up -d --build
+	$(COMPOSE) pull
+	$(COMPOSE) up -d
 	@echo "UI http://127.0.0.1:$${FREYA_UI_PORT:-8080}  worker :$${FREYA_WORKER_PORT:-8091}"
 	@echo "Docs: docs/COMPOSE.md"
 
 compose-up-gpu: ## Compose + NVIDIA GPU for freya-worker
 	@test -f $(COMPOSE_ENV) || (echo "Copy deploy/compose/.env.example → $(COMPOSE_ENV) and set keys"; exit 1)
-	docker compose -f $(COMPOSE_FILE) -f $(COMPOSE_GPU_FILE) --env-file $(COMPOSE_ENV) up -d --build
+	docker compose -f $(COMPOSE_FILE) -f $(COMPOSE_GPU_FILE) --env-file $(COMPOSE_ENV) pull
+	docker compose -f $(COMPOSE_FILE) -f $(COMPOSE_GPU_FILE) --env-file $(COMPOSE_ENV) up -d
 	@echo "UI http://127.0.0.1:$${FREYA_UI_PORT:-8080}  worker :$${FREYA_WORKER_PORT:-8091} (GPU)"
 
 compose-up-mcp: ## Compose + optional freya-mcp (:8090)
 	@test -f $(COMPOSE_ENV) || (echo "Copy deploy/compose/.env.example → $(COMPOSE_ENV) and set keys"; exit 1)
-	COMPOSE_PROFILES=mcp $(COMPOSE) up -d --build
+	COMPOSE_PROFILES=mcp $(COMPOSE) pull
+	COMPOSE_PROFILES=mcp $(COMPOSE) up -d
 	@echo "UI :8080  worker :8091  MCP http://127.0.0.1:$${FREYA_MCP_PORT:-8090}/mcp"
 
 compose-down: ## Stop Compose stack

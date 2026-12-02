@@ -25,7 +25,7 @@ cp deploy/compose/.env.example deploy/compose/.env
 mkdir -p /mnt/game2/freya/{gallery,models,secrets}
 sudo chown -R 65532:65532 /mnt/game2/freya/gallery /mnt/game2/freya/secrets /mnt/game2/freya/models
 
-make compose-up          # build + start api, web, worker
+make compose-up          # pull Harbor pins + start api, web, worker
 # make compose-up-gpu    # same + nvidia device reservation
 # make compose-up-mcp    # also start freya-mcp (:8090)
 ```
@@ -33,7 +33,8 @@ make compose-up          # build + start api, web, worker
 Equivalent without Make:
 
 ```bash
-docker compose -f deploy/compose/compose.yaml --env-file deploy/compose/.env up -d --build
+docker compose -f deploy/compose/compose.yaml --env-file deploy/compose/.env pull
+docker compose -f deploy/compose/compose.yaml --env-file deploy/compose/.env up -d
 ```
 
 Stop:
@@ -84,7 +85,7 @@ With [nvidia-container-toolkit](https://docs.nvidia.com/datacenter/cloud-native/
 make compose-up-gpu
 ```
 
-That merges [`deploy/compose/compose.gpu.yaml`](../deploy/compose/compose.gpu.yaml), builds [`Dockerfile.worker`](../Dockerfile.worker) (Diffusers + CUDA), and reserves a GPU. Weights load on demand from `FREYA_MODELS_DIR` and unload after generate unless `FREYA_ENGINE_KEEP_LOADED=1`.
+That merges [`deploy/compose/compose.gpu.yaml`](../deploy/compose/compose.gpu.yaml), pulls the Harbor diffusion-worker image (or `FREYA_WORKER_IMAGE`), and reserves a GPU. Weights load on demand from `FREYA_MODELS_DIR` and unload after generate unless `FREYA_ENGINE_KEEP_LOADED=1`.
 
 Standalone GPU host (Studio elsewhere): `./scripts/run-local-worker.sh` → container `freya-local-worker` on `:8091`.
 
@@ -98,22 +99,22 @@ make compose-up-mcp
 
 ## Images
 
-Compose builds from repo Dockerfiles:
+Meta freya **pulls** prebuilt Harbor images from the peel pipelines (see [GITLAB_DEPLOY.md](GITLAB_DEPLOY.md)). Override with `FREYA_*_IMAGE` in `.env` — prefer explicit `v0.1.N` tags.
 
-| Service | Dockerfile | Target |
-|---------|------------|--------|
-| freya-api | `Dockerfile` | `api` |
-| freya-worker | `Dockerfile` (`worker`) or `Dockerfile.worker` with GPU overlay | stub / Diffusers+CUDA |
-| freya-mcp | `Dockerfile` | `mcp` |
-| freya-web | `Dockerfile.web` | (nginx) |
+| Service | Default image |
+|---------|---------------|
+| freya-api | `harbor.dataknife.net/library/freya-api:latest` |
+| freya-web | `harbor.dataknife.net/library/freya-web:latest` |
+| freya-worker | `harbor.dataknife.net/library/freya-diffusion-worker:latest` |
+| freya-mcp | `harbor.dataknife.net/library/freya-mcp:latest` |
 
-First build compiles the Rust workspace and is slow; later rebuilds use Docker layer cache.
+Component source/build lives in `DataKnifeAI/freya-{api,web,worker,mcp,operator}` — not in this meta repo’s Compose path.
 
 ## Makefile targets
 
 | Target | Action |
 |--------|--------|
-| `compose-up` | Build + start api, web, worker |
+| `compose-up` | Pull pins + start api, web, worker |
 | `compose-up-gpu` | Same + GPU overlay |
 | `compose-up-mcp` | Same + MCP profile |
 | `compose-down` | Stop and remove containers |
