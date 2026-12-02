@@ -93,10 +93,11 @@ compose-up: ## Single-system Freya via Compose (api+web+worker; pulls Harbor pin
 	@echo "UI http://127.0.0.1:$${FREYA_UI_PORT:-8080}  worker :$${FREYA_WORKER_PORT:-8091}"
 	@echo "Docs: docs/COMPOSE.md"
 
-compose-up-gpu: ## Compose + NVIDIA GPU for freya-worker
+compose-up-gpu: ## Compose + NVIDIA GPU worker (builds Dockerfile.worker / FREYA_WORKER_GPU_IMAGE)
 	@test -f $(COMPOSE_ENV) || (echo "Copy deploy/compose/.env.example → $(COMPOSE_ENV) and set keys"; exit 1)
-	docker compose -f $(COMPOSE_FILE) -f $(COMPOSE_GPU_FILE) --env-file $(COMPOSE_ENV) pull
-	docker compose -f $(COMPOSE_FILE) -f $(COMPOSE_GPU_FILE) --env-file $(COMPOSE_ENV) up -d
+	# Pull pinned api/web/(mcp); build CUDA worker from Dockerfile.worker unless FREYA_WORKER_GPU_IMAGE is set.
+	docker compose -f $(COMPOSE_FILE) -f $(COMPOSE_GPU_FILE) --env-file $(COMPOSE_ENV) pull freya-api freya-web
+	docker compose -f $(COMPOSE_FILE) -f $(COMPOSE_GPU_FILE) --env-file $(COMPOSE_ENV) up -d --build
 	@echo "UI http://127.0.0.1:$${FREYA_UI_PORT:-8080}  worker :$${FREYA_WORKER_PORT:-8091} (GPU)"
 
 compose-up-mcp: ## Compose + optional freya-mcp (:8090)
