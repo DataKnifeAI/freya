@@ -19,7 +19,7 @@ mono-publish-deploy-eol:
   stage: notice
   image: alpine:3.20
   tags:
-    - klaus
+    - kubernetes
   script:
     - |
       set -euo pipefail
