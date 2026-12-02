@@ -1,23 +1,19 @@
 # Freya single-system stack (no Kubernetes / operator).
-# Distinct from legacy/docker-compose.yml (ComfyUI / SwarmUI / Ollama).
+# Meta freya pins prebuilt Harbor images from peel repos — it does not rebuild all five.
 #
 # Quick start:
 #   cp deploy/compose/.env.example deploy/compose/.env
-#   # edit .env — OPENROUTER_API_KEY + FREYA_ADMIN_PASSWORD
+#   # edit .env — OPENROUTER_API_KEY + FREYA_ADMIN_PASSWORD + image pins
 #   make compose-up
 #   # UI http://127.0.0.1:8080  worker stays on the compose network  optional MCP 127.0.0.1:8090
 #
-# Docs: docs/COMPOSE.md
+# Override any pin via FREYA_*_IMAGE. Docs: docs/COMPOSE.md / docs/GITLAB_DEPLOY.md
 
 name: freya
 
 services:
   freya-api:
-    build:
-      context: ../..
-      dockerfile: Dockerfile
-      target: api
-    image: ${FREYA_API_IMAGE:-freya-api:local}
+    image: ${FREYA_API_IMAGE:-harbor.dataknife.net/library/freya-api:latest}
     container_name: freya-api
     restart: unless-stopped
     environment:
@@ -49,10 +45,7 @@ services:
     # (see docs/COMPOSE.md). No operator / CRDs on this path.
 
   freya-web:
-    build:
-      context: ../..
-      dockerfile: Dockerfile.web
-    image: ${FREYA_WEB_IMAGE:-freya-web:local}
+    image: ${FREYA_WEB_IMAGE:-harbor.dataknife.net/library/freya-web:latest}
     container_name: freya-web
     restart: unless-stopped
     environment:
@@ -65,11 +58,7 @@ services:
       - freya-api
 
   freya-worker:
-    build:
-      context: ../..
-      dockerfile: Dockerfile
-      target: worker
-    image: ${FREYA_WORKER_IMAGE:-freya-worker:local}
+    image: ${FREYA_WORKER_IMAGE:-harbor.dataknife.net/library/freya-diffusion-worker:latest}
     container_name: freya-worker
     restart: unless-stopped
     environment:
@@ -82,17 +71,12 @@ services:
     # Publishing 8091 with an empty FREYA_WORKER_TOKEN exposes generate and deletes.
     networks:
       - freya
-    # GPU Diffusers engine: `make compose-up-gpu` (compose.gpu.yaml / Dockerfile.worker).
-    # Default image is the Rust stub (no VRAM). Host GPU path: ./scripts/run-local-worker.sh
+    # GPU Diffusers: `make compose-up-gpu` (compose.gpu.yaml). Default pull is the Harbor worker image.
 
   # Optional: `make compose-up-mcp` or COMPOSE_PROFILES=mcp
   freya-mcp:
     profiles: ["mcp"]
-    build:
-      context: ../..
-      dockerfile: Dockerfile
-      target: mcp
-    image: ${FREYA_MCP_IMAGE:-freya-mcp:local}
+    image: ${FREYA_MCP_IMAGE:-harbor.dataknife.net/library/freya-mcp:latest}
     container_name: freya-mcp
     restart: unless-stopped
     environment:
