@@ -95,11 +95,12 @@ compose-up: ## Single-system Freya via Compose (api+web+worker; pulls Harbor pin
 
 compose-up-gpu: ## Compose + NVIDIA GPU worker (build Dockerfile.worker, or pull FREYA_WORKER_GPU_IMAGE)
 	@test -f $(COMPOSE_ENV) || (echo "Copy deploy/compose/.env.example → $(COMPOSE_ENV) and set keys"; exit 1)
-	@GPU_IMG=$$(sed -n 's/^FREYA_WORKER_GPU_IMAGE=//p' $(COMPOSE_ENV) | head -1 | tr -d '"' | tr -d "'" | tr -d '\r'); \
-	docker compose -f $(COMPOSE_FILE) -f $(COMPOSE_GPU_FILE) --env-file $(COMPOSE_ENV) pull freya-api freya-web; \
+	@set -e; \
+	GPU_IMG=$$(sed -n 's/^FREYA_WORKER_GPU_IMAGE=//p' $(COMPOSE_ENV) | head -1 | tr -d '"' | tr -d "'" | tr -d '\r'); \
+	docker compose -f $(COMPOSE_FILE) -f $(COMPOSE_GPU_FILE) --env-file $(COMPOSE_ENV) pull freya-api freya-web && \
 	if [ -n "$$GPU_IMG" ]; then \
 	  echo "Using prebuilt GPU worker $$GPU_IMG (pull, no local Dockerfile.worker build)"; \
-	  docker compose -f $(COMPOSE_FILE) -f $(COMPOSE_GPU_FILE) --env-file $(COMPOSE_ENV) pull freya-worker; \
+	  docker compose -f $(COMPOSE_FILE) -f $(COMPOSE_GPU_FILE) --env-file $(COMPOSE_ENV) pull freya-worker && \
 	  docker compose -f $(COMPOSE_FILE) -f $(COMPOSE_GPU_FILE) --env-file $(COMPOSE_ENV) up -d --no-build; \
 	else \
 	  echo "Building CUDA worker from Dockerfile.worker"; \
