@@ -1,10 +1,13 @@
 # Optional GPU overlay for freya-worker (nvidia-container-toolkit required).
-# Builds the Diffusers/CUDA image from Dockerfile.worker (not the stub / plain Harbor pin).
-# Override with FREYA_WORKER_GPU_IMAGE to pull a prebuilt peel tag instead of building.
-# Usage: make compose-up-gpu
-#    or: docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.gpu.yaml --env-file deploy/compose/.env up -d --build
+# Default path (no FREYA_WORKER_GPU_IMAGE): Makefile builds Dockerfile.worker via --build.
+# Prebuilt path: set FREYA_WORKER_GPU_IMAGE=harbor…/freya-diffusion-worker:vX — Makefile pulls
+# and `up --no-build` (build: below is ignored when --no-build is passed).
 #
-# Standalone GPU host (kind/prd Studio → this box): ./scripts/run-local-worker.sh
+# Models: compose mounts host FREYA_MODELS_DIR → /data/models; override image CMD so clap
+# --models-dir matches that mount (Dockerfile.worker defaults to /models).
+#
+# Usage: make compose-up-gpu
+# Standalone GPU host: ./scripts/run-local-worker.sh
 
 services:
   freya-worker:
@@ -12,7 +15,11 @@ services:
       context: ../..
       dockerfile: Dockerfile.worker
     image: ${FREYA_WORKER_GPU_IMAGE:-freya-diffusion-worker:local}
+    # Align with compose.yaml volume ${FREYA_MODELS_DIR}:/data/models
+    command: ["--port", "8091", "--models-dir", "/data/models"]
     environment:
+      FREYA_MODELS_DIR: /data/models
+      HF_HOME: /data/models/.hf-cache
       NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
       FREYA_ENGINE_URL: http://127.0.0.1:8092

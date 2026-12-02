@@ -85,7 +85,7 @@ With [nvidia-container-toolkit](https://docs.nvidia.com/datacenter/cloud-native/
 make compose-up-gpu
 ```
 
-That merges [`deploy/compose/compose.gpu.yaml`](../deploy/compose/compose.gpu.yaml), **builds** [`Dockerfile.worker`](../Dockerfile.worker) (Diffusers + CUDA; sets `FREYA_ENGINE_URL`), and reserves a GPU. Override with `FREYA_WORKER_GPU_IMAGE` to pull a prebuilt peel tag instead of building. Do not use the default compose Harbor worker pin alone with the GPU overlay — that path expects the engine on `:8092`. Weights load on demand from `FREYA_MODELS_DIR` and unload after generate unless `FREYA_ENGINE_KEEP_LOADED=1`.
+That merges [`deploy/compose/compose.gpu.yaml`](../deploy/compose/compose.gpu.yaml), sets `FREYA_ENGINE_URL`, reserves a GPU, and points the worker at `/data/models` (same volume as default compose). Without `FREYA_WORKER_GPU_IMAGE`, Make **builds** [`Dockerfile.worker`](../Dockerfile.worker). With `FREYA_WORKER_GPU_IMAGE` set in `.env`, Make **pulls** that image and runs `up --no-build` (no local CUDA rebuild). Do not use the default compose Harbor worker pin alone with the GPU overlay unless it is a Diffusers/CUDA image — the overlay expects the engine on `:8092`. Weights load on demand from the compose models volume and unload after generate unless `FREYA_ENGINE_KEEP_LOADED=1`.
 
 Standalone GPU host (Studio elsewhere): `./scripts/run-local-worker.sh` → container `freya-local-worker` on `:8091`.
 
