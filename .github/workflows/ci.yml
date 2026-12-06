@@ -19,14 +19,13 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Validate Docker Compose
+      - name: Validate legacy Docker Compose
         run: |
-          # Compose stack lives under legacy/ after the OpenRouter operator cutover
           if [ ! -f legacy/.env ]; then
             touch legacy/.env
           fi
           docker compose -f legacy/docker-compose.yml --project-directory legacy config > /dev/null
-          echo "✅ Docker Compose configuration is valid"
+          echo "✅ legacy Docker Compose configuration is valid"
 
       - name: Install kube-score
         run: |
@@ -47,30 +46,19 @@ jobs:
           sudo mv kube-score /usr/local/bin/
           kube-score version
 
-      - name: Validate Kubernetes Manifests
+      - name: Validate legacy Kubernetes Manifests
         run: |
-          # Ignore checks that aren't applicable for GPU workloads
-          # - container-image-tag: Using latest is acceptable for this project
-          # - pod-networkpolicy: Requires CNI support, optional
-          # - deployment-has-poddisruptionbudget: Optional for single replica deployments
-          # - container-security-context-readonlyrootfilesystem: GPU workloads often need writable root FS
-          # - container-security-context-user-group-id: GPU access may require specific user IDs
-          # - ingress-targets-service: Cross-file validation issue
           IGNORE_CHECKS="container-image-tag,pod-networkpolicy,deployment-has-poddisruptionbudget,container-security-context-readonlyrootfilesystem,container-security-context-user-group-id"
-          
+
           ERROR_COUNT=0
-          for file in $(find k8s -name "*.yaml" -type f); do
+          for file in $(find legacy/k8s -name "*.yaml" -type f); do
             echo "Validating $file with kube-score"
-            # Use --ignore-test to skip checks that aren't applicable
-            # Also ignore ingress service matching (checks across files)
             if OUTPUT=$(kube-score score --ignore-test "$IGNORE_CHECKS" --ignore-test ingress-targets-service "$file" 2>&1); then
               echo "✅ $file passed kube-score validation"
               echo "$OUTPUT" | head -30
             else
-              EXIT_CODE=$?
               echo "kube-score output:"
               echo "$OUTPUT"
-              # Check if there are any remaining CRITICAL issues after ignoring
               if echo "$OUTPUT" | grep -q "\[CRITICAL\]"; then
                 echo "❌ $file has CRITICAL issues that need attention"
                 ERROR_COUNT=$((ERROR_COUNT + 1))
@@ -82,18 +70,21 @@ jobs:
           done
           if [ $ERROR_COUNT -gt 0 ]; then
             echo "❌ Validation failed for $ERROR_COUNT file(s) with CRITICAL issues"
-            echo "Please review and address the CRITICAL issues above"
             exit 1
           fi
-          echo "✅ All Kubernetes manifests passed validation"
+          echo "✅ All legacy Kubernetes manifests passed validation"
 
       - name: Check YAML syntax
         run: |
           find . -name "*.yml" -o -name "*.yaml" | grep -v node_modules | while read file; do
+            # Skip one-line redirect stubs under deploy/compose (comment-only files)
+            case "$file" in
+              ./deploy/compose/*) echo "Skipping redirect stub $file"; continue ;;
+            esac
             echo "Checking $file"
-            # Use safe_load_all for multi-document YAML files
             python3 -c "import yaml; list(yaml.safe_load_all(open('$file')))" || exit 1
-          done || echo "⚠️  Python YAML check skipped"
+          done
+          echo "✅ YAML syntax check complete"
 
       - name: Validate Makefile
         run: |
@@ -107,35 +98,18 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
       - name: Install hadolint
         run: |
           wget -O /usr/local/bin/hadolint https://github.com/hadolint/hadolint/releases/latest/download/hadolint-Linux-x86_64
           chmod +x /usr/local/bin/hadolint
 
-      - name: Validate legacy ComfyUI Dockerfile
+      - name: Validate legacy Dockerfiles
         run: |
-          echo "Validating legacy/Dockerfile.comfyui..."
-          hadolint legacy/Dockerfile.comfyui || echo "⚠️  ComfyUI Dockerfile had linting warnings (non-blocking)"
-          echo "✅ ComfyUI Dockerfile validation complete"
-
-      - name: Validate legacy SwarmUI Dockerfile
-        run: |
-          echo "Validating legacy/Dockerfile.swarmui..."
-          hadolint legacy/Dockerfile.swarmui || echo "⚠️  SwarmUI Dockerfile had linting warnings (non-blocking)"
-          echo "✅ SwarmUI Dockerfile validation complete"
-
-      - name: Validate Freya Dockerfiles
-        run: |
-          for f in Dockerfile Dockerfile.web; do
-            if [ -f "$f" ]; then
-              echo "Validating $f..."
-              hadolint "$f" || echo "⚠️  $f had linting warnings (non-blocking)"
-            fi
+          for f in legacy/Dockerfile.comfyui legacy/Dockerfile.swarmui; do
+            echo "Validating $f..."
+            hadolint "$f" || echo "⚠️  $f had linting warnings (non-blocking)"
           done
-          echo "✅ Freya Dockerfile validation complete"
+          echo "✅ Legacy Dockerfile validation complete"
 
   test-scripts:
     name: Test Scripts
@@ -146,15 +120,14 @@ jobs:
 
       - name: Make scripts executable
         run: |
-          chmod +x scripts/linux/*.sh k8s/*.sh 2>/dev/null || true
+          chmod +x legacy/scripts/linux/*.sh legacy/k8s/*.sh 2>/dev/null || true
 
       - name: Check bash script syntax
         run: |
-          for script in scripts/linux/*.sh k8s/*.sh; do
-            if [ -f "$script" ]; then
-              echo "Checking $script"
-              bash -n "$script" || exit 1
-            fi
+          shopt -s nullglob
+          for script in legacy/scripts/linux/*.sh legacy/k8s/*.sh; do
+            echo "Checking $script"
+            bash -n "$script" || exit 1
           done
           echo "✅ All bash scripts have valid syntax"
 
@@ -163,7 +136,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           Push-Location $env:GITHUB_WORKSPACE
-          $files = @('make.ps1') + (Get-ChildItem -Path 'scripts/windows/*.ps1' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+          $files = @('legacy/make.ps1') + (Get-ChildItem -Path 'legacy/scripts/windows/*.ps1' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
           foreach ($f in $files) {
             if (-not (Test-Path $f)) { continue }
             $errs = $null
@@ -188,7 +161,6 @@ jobs:
 
       - name: Check for secrets
         run: |
-          # Basic check for common secret patterns
           if grep -rE "(password|secret|token|api_key|apikey)\s*[=:]\s*['\"][^'\"]{10,}" --include="*.yml" --include="*.yaml" --include="*.sh" --include="*.ps1" .; then
             echo "⚠️  Potential secrets found, please review"
             exit 1
