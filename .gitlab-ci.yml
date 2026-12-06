@@ -3,7 +3,10 @@
 # Component images and selective deploys live in the peel GitLab mirrors:
 #   dk-raas/dkai/tools/freya-{web,worker,api,mcp,operator}
 #
-# This project may still receive GitHub→GitLab mirrors for docs/compose history.
+# Stack docs / Compose pins / channels live in freya-web:
+#   https://github.com/DataKnifeAI/freya-web (docs/stack/, deploy/compose/, channels/)
+#
+# This project may still receive GitHub→GitLab mirrors for history.
 # It must NOT publish library/freya-* or patch FreyaStudio / operator / worker.
 
 workflow:
@@ -30,4 +33,4 @@ mono-publish-deploy-eol:
       echo "  https://gitlab.com/dk-raas/dkai/tools/freya-api"
       echo "  https://gitlab.com/dk-raas/dkai/tools/freya-mcp"
       echo "  https://gitlab.com/dk-raas/dkai/tools/freya-operator"
-      echo "Docs: docs/GITLAB_DEPLOY.md"
+      echo "Docs: https://github.com/DataKnifeAI/freya-web/blob/main/docs/stack/GITLAB_DEPLOY.md"

@@ -1,12 +1,3 @@
-# Rust
-/target
-/data
-**/*.rs.bk
-
-# Web
-web/node_modules
-web/dist
-
 # Python (legacy)
 __pycache__/
 *.py[cod]
