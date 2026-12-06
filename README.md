@@ -18,9 +18,11 @@ This repository is the **archived-ready** Freya monorepo. Product code, Compose 
 **Stack docs:** [freya-web `docs/stack/`](https://github.com/DataKnifeAI/freya-web/tree/main/docs/stack)  
 **Channel/compat manifest:** [freya-web `channels/`](https://github.com/DataKnifeAI/freya-web/tree/main/channels)
 
+If you reuse an existing Compose `.env` with relative `FREYA_GALLERY_DIR`, `FREYA_MODELS_DIR`, or `FREYA_SECRETS_DIR` values (for example `./data/gallery`), replace them with absolute host paths and confirm the resolved mounts match the previous install before the first `compose up` from a freya-web checkout.
+
 Historical ComfyUI / SwarmUI / Ollama material remains under [`legacy/`](legacy/).
 
-One-line stubs under [`docs/`](docs/) and [`deploy/compose/`](deploy/compose/) point at the freya-web paths.
+Stubs under [`docs/`](docs/) and [`deploy/compose/`](deploy/compose/) point at the freya-web paths.
 
 ## License
 
